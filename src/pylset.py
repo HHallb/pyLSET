@@ -52,6 +52,7 @@ class setup_simulation(setup_io):
         'correction_method':     'MBO',
         'use_coloring':          False,
         'coloring_separation':   2,
+        'field_batch_size':      8,
         'device_type':           'gpu',
         'device_number':         0,
         'dtype_cpu':             np.double,
@@ -115,6 +116,7 @@ class setup_simulation(setup_io):
         self.set_update_scheme(cfg['update_scheme'])
         self.set_reinit_method(cfg['reinit_method'])
         self._reinit_iterations = cfg['reinit_iterations']
+        self.set_field_batch_size(cfg['field_batch_size'])
         self.set_correction_method(cfg['correction_method'])
         self.set_interface_mobility(cfg['interface_mobility'])
         self.set_interface_energy(cfg['interface_energy'])
@@ -351,6 +353,55 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
+    def set_field_batch_size(self, field_batch_size: Optional[int]) -> None:
+        """
+        Set the number of level set fields processed together.
+
+        `do_step_update()` evaluates the right hand side for this many fields at
+        a time, which limits the temporary memory to a multiple of the batch
+        size rather than of the total number of fields. Smaller batches use less
+        memory, larger batches run faster on GPUs with enough memory.
+
+        Parameters
+        ----------
+        field_batch_size : int or None
+            Number of fields per batch. None processes all fields at once.
+
+        Raises
+        ------
+        ValueError
+            If the batch size is not positive.
+        """
+        if field_batch_size is not None and int(field_batch_size) < 1:
+            raise ValueError(f"field_batch_size must be a positive integer or None, got {field_batch_size}")
+        self._field_batch_size = None if field_batch_size is None else int(field_batch_size)
+
+# =====================================================================================
+
+    def get_field_batch_size(self) -> Optional[int]:
+        """
+        Get the number of level set fields processed together.
+
+        Returns
+        -------
+        field_batch_size : int or None
+            Number of fields per batch, None if all fields are processed at once.
+        """
+        return self._field_batch_size
+
+# =====================================================================================
+
+    def _get_field_batches(self, indices: np.ndarray) -> List[np.ndarray]:
+        """
+        Split field indices into batches of at most `field_batch_size` fields.
+        """
+        if indices.size == 0:
+            return []
+        b = indices.size if self._field_batch_size is None else self._field_batch_size
+        return [indices[i:i + b] for i in range(0, indices.size, b)]
+
+# =====================================================================================
+
     def set_phi(self, phi: Union[np.ndarray, torch.Tensor]) -> None:
         """
         Set the level set fields.
@@ -506,6 +557,8 @@ class setup_simulation(setup_io):
         heterogeneous formulation) is included in this version. Immobile fields
         are not changed. The interaction correction and the reinitialization are
         separate calls, `do_interaction_correction()` and `do_reinitialization()`.
+        The fields are processed in batches of `field_batch_size` fields to
+        limit the temporary memory.
 
         Raises
         ------
@@ -518,24 +571,30 @@ class setup_simulation(setup_io):
         if self._dtime is not None and self._dtime > self.get_stable_dtime() / self._cfl:
             print(f"Warning: dtime={self._dtime:.3e} exceeds the explicit stability limit {self.get_stable_dtime()/self._cfl:.3e}")
 
-        mobile = torch.as_tensor(self._field_mobile, device=self._device)
-        all_mobile = bool(self._field_mobile.all())
-        u = self._phi_d if all_mobile else self._phi_d[mobile]
-
-        if self._update_scheme == 'euler':
-            u_new = u + dt * self._get_rhs(u)
-        elif self._update_scheme == 'rk2':
-            u1 = u + dt * self._get_rhs(u)
-            u_new = 0.5 * u + 0.5 * (u1 + dt * self._get_rhs(u1))
-        else:
-            u1 = u + dt * self._get_rhs(u)
-            u2 = 0.75 * u + 0.25 * (u1 + dt * self._get_rhs(u1))
-            u_new = u / 3.0 + 2.0 / 3.0 * (u2 + dt * self._get_rhs(u2))
-
-        if all_mobile:
-            self._phi_d.copy_(u_new)
-        else:
-            self._phi_d[mobile] = u_new
+        for batch in self._get_field_batches(np.flatnonzero(self._field_mobile)):
+            contiguous = batch[-1] - batch[0] + 1 == batch.size
+            if contiguous:
+                u = self._phi_d[int(batch[0]):int(batch[-1]) + 1]   # view, updated in place
+            else:
+                index = torch.as_tensor(batch, device=self._device)
+                u = self._phi_d[index]                              # copy, written back below
+            if self._update_scheme == 'euler':
+                u_new = u + dt * self._get_rhs(u)
+            elif self._update_scheme == 'rk2':
+                u1 = u + dt * self._get_rhs(u)
+                u_new = 0.5 * u + 0.5 * (u1 + dt * self._get_rhs(u1))
+                del u1
+            else:
+                u1 = u + dt * self._get_rhs(u)
+                u2 = 0.75 * u + 0.25 * (u1 + dt * self._get_rhs(u1))
+                del u1
+                u_new = u / 3.0 + 2.0 / 3.0 * (u2 + dt * self._get_rhs(u2))
+                del u2
+            if contiguous:
+                u.copy_(u_new)
+            else:
+                self._phi_d[index] = u_new
+            del u, u_new
         self._time += dt
         self._step += 1
 
@@ -690,18 +749,22 @@ class setup_simulation(setup_io):
             result = {}
             result['void_before'], result['overlap_before'] = self.get_void_overlap()
         if idx.size >= 2:
-            sub = self._phi_d[idx] if idx.size < self._phi_d.shape[0] else self._phi_d
-            top = torch.topk(sub, 2, dim=0)
-            v1, v2 = top.values[0], top.values[1]
-            i1 = top.indices[0]
-            for j in range(idx.size):
+            # Largest and second largest value and index of the largest, accumulated one field at a time
+            v1 = torch.full_like(self._phi_d[0], -float('inf'))
+            v2 = torch.full_like(self._phi_d[0], -float('inf'))
+            i1 = torch.full(v1.shape, -1, dtype=torch.int32, device=self._device)
+            for k in idx:
+                v = self._phi_d[k]
+                larger = v > v1
+                v2 = torch.where(larger, v1, torch.maximum(v2, v))
+                v1 = torch.where(larger, v, v1)
+                i1 = torch.where(larger, torch.full_like(i1, int(k)), i1)
+            for k in idx:
                 if method == 'MBO':
-                    other = torch.where(i1 == j, v2, v1)
-                    sub[j] = 0.5 * (sub[j] - other)
+                    other = torch.where(i1 == int(k), v2, v1)
+                    self._phi_d[k].sub_(other).mul_(0.5)
                 else:
-                    sub[j] = sub[j] - 0.5 * (v1 + v2)
-            if idx.size < self._phi_d.shape[0]:
-                self._phi_d[idx] = sub
+                    self._phi_d[k].sub_(0.5 * (v1 + v2))
         if report:
             result['void_after'], result['overlap_after'] = self.get_void_overlap()
         return result
@@ -723,12 +786,14 @@ class setup_simulation(setup_io):
         overlap_fraction : float
             Fraction of grid points in overlaps.
         """
-        idx = np.flatnonzero(self._field_mobile)
-        n_pos = (self._phi_d[idx] > 0).sum(dim=0)
-        void = n_pos == 0
-        imm = np.flatnonzero(~self._field_mobile)
-        if imm.size:
-            void &= ~(self._phi_d[imm] > 0).any(dim=0)
+        n_pos = torch.zeros(self._phi_d.shape[1:], dtype=torch.int32, device=self._device)
+        in_immobile = torch.zeros(self._phi_d.shape[1:], dtype=torch.bool, device=self._device)
+        for k in range(self._phi_d.shape[0]):
+            if self._field_mobile[k]:
+                n_pos += (self._phi_d[k] > 0).to(torch.int32)
+            else:
+                in_immobile |= self._phi_d[k] > 0
+        void = (n_pos == 0) & ~in_immobile
         n = float(np.prod(self._ndiv))
         return float(void.sum()) / n, float((n_pos >= 2).sum()) / n
 

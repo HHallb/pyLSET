@@ -5,7 +5,7 @@
 import numpy as np
 import datetime
 import torch
-from typing import Union, List, Dict, Any, Tuple
+from typing import Union, List, Dict, Any, Tuple, Optional
 from pylset_grid import setup_grid
 
 class setup_base(setup_grid):
@@ -486,3 +486,113 @@ class setup_base(setup_grid):
             Smoothed sign of `f`.
         """
         return f / torch.sqrt(f * f + width * width)
+
+# =====================================================================================
+
+    def get_heaviside_smoothed(self, f: Union[np.ndarray, torch.Tensor], width: float) -> Union[np.ndarray, torch.Tensor]:
+        """
+        Smoothed Heaviside function of a level set field.
+
+        `H = 0` for `f < -width`, `H = 1` for `f > width` and
+        `H = (1 + f/width + sin(pi f/width)/pi)/2` in between (Osher and Fedkiw
+        2003, eq. 1.22). The result has the type (NumPy or PyTorch) of the input.
+
+        Parameters
+        ----------
+        f : ndarray or torch.Tensor
+            Level set field, positive inside.
+        width : float
+            Half width of the smoothing zone.
+
+        Returns
+        -------
+        H : ndarray or torch.Tensor
+            Smoothed Heaviside function, between 0 and 1.
+        """
+        lib = torch if isinstance(f, torch.Tensor) else np
+        x = lib.clip(f / width, -1.0, 1.0)
+        return 0.5 * (1.0 + x + lib.sin(np.pi * x) / np.pi)
+
+# =====================================================================================
+
+    def _get_smooth_measure(self, phi: Union[np.ndarray, torch.Tensor], width: Optional[float]) -> Union[float, np.ndarray]:
+        """
+        Integral of the smoothed Heaviside function over the domain, for one or several fields.
+        """
+        if width is None:
+            width = 1.5 * float(np.max(self._ddiv))
+        cell = float(np.prod(self._ddiv))
+        dims = tuple(range(-self._ndim, 0))
+        if isinstance(phi, torch.Tensor):
+            m = self.get_heaviside_smoothed(phi, width).sum(dim=dims) * cell
+            m = m.detach().cpu().numpy()
+        else:
+            m = self.get_heaviside_smoothed(np.asarray(phi, dtype=float), width).sum(axis=dims) * cell
+        return float(m) if np.ndim(m) == 0 else np.asarray(m)
+
+# =====================================================================================
+
+    def get_smooth_area(self, phi: Union[np.ndarray, torch.Tensor], width: Optional[float] = None) -> Union[float, np.ndarray]:
+        """
+        Area enclosed by the zero contour of a 2D level set field.
+
+        The area is the integral of the smoothed Heaviside function of `phi`
+        (`get_heaviside_smoothed()`). Unlike a count of positive grid points, it
+        resolves changes in area far below one cell. For a signed distance
+        function the smoothing gives a small systematic overestimate of curved
+        areas, about `0.13 (width/R)^2` relative error for a circle of radius R.
+
+        Parameters
+        ----------
+        phi : ndarray or torch.Tensor, shape ndiv or (n_fields, *ndiv)
+            Level set field or stack of fields, positive inside.
+        width : float, optional
+            Half width of the smoothing zone. Defaults to 1.5 times the largest
+            grid spacing.
+
+        Returns
+        -------
+        area : float or ndarray
+            Enclosed area, one value per field for a stack of fields.
+
+        Raises
+        ------
+        ValueError
+            If the grid is not 2D.
+        """
+        if self._ndim != 2:
+            raise ValueError("get_smooth_area() is for 2D grids, use get_smooth_volume() in 3D")
+        return self._get_smooth_measure(phi, width)
+
+# =====================================================================================
+
+    def get_smooth_volume(self, phi: Union[np.ndarray, torch.Tensor], width: Optional[float] = None) -> Union[float, np.ndarray]:
+        """
+        Volume enclosed by the zero contour of a 3D level set field.
+
+        The volume is the integral of the smoothed Heaviside function of `phi`
+        (`get_heaviside_smoothed()`). For a signed distance function the
+        smoothing gives a small systematic overestimate of curved volumes, about
+        `0.39 (width/R)^2` relative error for a sphere of radius R.
+
+        Parameters
+        ----------
+        phi : ndarray or torch.Tensor, shape ndiv or (n_fields, *ndiv)
+            Level set field or stack of fields, positive inside.
+        width : float, optional
+            Half width of the smoothing zone. Defaults to 1.5 times the largest
+            grid spacing.
+
+        Returns
+        -------
+        volume : float or ndarray
+            Enclosed volume, one value per field for a stack of fields.
+
+        Raises
+        ------
+        ValueError
+            If the grid is not 3D.
+        """
+        if self._ndim != 3:
+            raise ValueError("get_smooth_volume() is for 3D grids, use get_smooth_area() in 2D")
+        return self._get_smooth_measure(phi, width)

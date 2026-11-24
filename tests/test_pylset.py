@@ -45,15 +45,6 @@ def make_sim(domain_size, ndiv, **kwargs):
     return pylset.setup_simulation(domain_size, ndiv, config=cfg)
 
 
-def smooth_area(sim, phi):
-    """Area or volume inside the zero contour with a smoothed Heaviside function."""
-    h = float(np.max(sim.get_ddiv()))
-    eps = 1.5 * h
-    H = np.where(phi > eps, 1.0, np.where(phi < -eps, 0.0,
-                 0.5 * (1.0 + phi / eps + np.sin(np.pi * phi / eps) / np.pi)))
-    return float(H.sum() * np.prod(sim.get_ddiv()))
-
-
 class test_grid_and_operators(unittest.TestCase):
 
     def test_dimension_from_ndiv(self):
@@ -84,6 +75,24 @@ class test_grid_and_operators(unittest.TestCase):
             exact = -2.0 * k ** 2 * np.sin(k * x) * np.cos(k * y)
             errors.append(np.max(np.abs(sim.to_host(sim.get_laplacian(f)) - exact)))
         self.assertGreater(errors[0] / errors[1], 3.5)    # second order
+
+    def test_smooth_area_and_volume(self):
+        sim = make_sim([64.0, 64.0], [64, 64], band_width=None)
+        x, y = sim.get_meshgrid()
+        phi = 15.3 - np.sqrt((x - 31.6) ** 2 + (y - 32.2) ** 2)
+        # The smoothing overestimates a circle by about 0.13 (width/R)^2 (0.13 percent here)
+        rel = sim.get_smooth_area(phi) / (np.pi * 15.3 ** 2) - 1.0
+        self.assertLess(abs(rel - 0.13 * (1.5 / 15.3) ** 2), 5.0e-4)
+        both = sim.get_smooth_area(sim.to_device(np.stack([phi, -phi])))
+        self.assertAlmostEqual(float(both[0] + both[1]), 64.0 * 64.0, places=3)
+        with self.assertRaises(ValueError):
+            sim.get_smooth_volume(phi)
+        sim3 = make_sim([32.0, 32.0, 32.0], [32, 32, 32], band_width=None)
+        x, y, z = sim3.get_meshgrid()
+        phi3 = 9.4 - np.sqrt((x - 16.2) ** 2 + (y - 15.7) ** 2 + (z - 16.1) ** 2)
+        # The smoothing overestimates a sphere by about 0.39 (width/R)^2 (1.0 percent here)
+        rel = sim3.get_smooth_volume(phi3) / (4.0 / 3.0 * np.pi * 9.4 ** 3) - 1.0
+        self.assertLess(abs(rel - 0.39 * (1.5 / 9.4) ** 2), 2.0e-3)
 
     def test_curvature_of_circle(self):
         sim = make_sim([64.0, 64.0], [64, 64])
@@ -201,7 +210,7 @@ class test_evolution(unittest.TestCase):
             if sim.get_step() % 20 == 0:
                 sim.do_reinitialization()
                 times.append(sim.get_time())
-                areas.append(smooth_area(sim, sim.get_phi()[0]))
+                areas.append(sim.get_smooth_area(sim.get_phi()[0]))
         rate = np.polyfit(times, areas, 1)[0]
         self.assertLess(abs(rate / (-2.0 * np.pi) - 1.0), 0.02)
 
@@ -211,7 +220,7 @@ class test_evolution(unittest.TestCase):
         R0 = 12.0
         labels = sim.do_sphere_labels(R0, center=(20.2, 19.7, 20.4))
         sim.set_phi(sim.do_sdf(labels))
-        V0 = smooth_area(sim, sim.get_phi()[0])
+        V0 = sim.get_smooth_volume(sim.get_phi()[0])
         t_end = 10.0
         while sim.get_time() < t_end:
             sim.do_step_update()
@@ -219,12 +228,27 @@ class test_evolution(unittest.TestCase):
             if sim.get_step() % 20 == 0:
                 sim.do_reinitialization()
         sim.do_reinitialization()
-        V = smooth_area(sim, sim.get_phi()[0])
+        V = sim.get_smooth_volume(sim.get_phi()[0])
         # Compare the change of R^2, using the measured initial volume as reference
         R2_0 = (3.0 * V0 / (4.0 * np.pi)) ** (2.0 / 3.0)
         R2 = (3.0 * V / (4.0 * np.pi)) ** (2.0 / 3.0)
         rate = (R2_0 - R2) / sim.get_time()
         self.assertLess(abs(rate / 4.0 - 1.0), 0.05)
+
+    def test_field_batches_give_identical_results(self):
+        results = []
+        for batch in (None, 1, 3):
+            sim = make_sim([48.0, 48.0], [48, 48], use_coloring=False, field_batch_size=batch)
+            labels = sim.do_voronoi_labels(7, seed=4)
+            sim.set_phi(sim.do_sdf(labels, immobile_ids=[5]))
+            for _ in range(20):
+                sim.do_step_update()
+                sim.do_interaction_correction()
+            sim.do_reinitialization()
+            results.append(sim.get_phi())
+        tol = 1.0e-12 if TEST_DTYPE == torch.float64 else 1.0e-5
+        self.assertLess(np.max(np.abs(results[1] - results[0])), tol)
+        self.assertLess(np.max(np.abs(results[2] - results[0])), tol)
 
     def test_immobile_domain_is_unchanged(self):
         sim = make_sim([48.0, 48.0], [48, 48])

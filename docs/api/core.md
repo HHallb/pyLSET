@@ -67,6 +67,7 @@ All parameters can be given in a configuration dictionary or as keyword argument
 | `correction_method` | `'MBO'` | Interaction correction, 'MBO' or 'Losasso' |
 | `use_coloring` | `False` | Group domains in shared fields |
 | `coloring_separation` | `2` | Graph distance separation for shared fields |
+| `field_batch_size` | `8` | Number of fields processed together in a time step, `None` for all at once |
 | `device_type` | `'gpu'` | 'cpu' or 'gpu' |
 | `device_number` | `0` | GPU number |
 | `dtype_cpu` | `np.double` | Floating point type of host arrays |

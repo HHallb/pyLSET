@@ -15,6 +15,8 @@ First code skeleton.
 - `do_interaction_correction()` with 'MBO' and 'Losasso', and void and overlap reporting.
 - A mobile or immobile flag per domain.
 - Domain ID maps (with coloring resolved by connected components), domain volumes.
+- Batched processing of level set fields (`field_batch_size`) in the time step, interaction correction and void count, to limit GPU memory.
+- `get_heaviside_smoothed()`, `get_smooth_area()` (2D) and `get_smooth_volume()` (3D) for the area or volume enclosed by a level set.
 - VTK output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`), and pyLSET HDF5 save and load.
 - Unit tests (24), run on CPU and GPU in double and single precision, and the example notebook `ex01_basic_2d.ipynb`.
 
@@ -22,4 +24,3 @@ First code skeleton.
 
 - Each reinitialization moves interfaces by an amount of order `h^2 kappa`. Reinitializing every 10 to 20 steps is recommended with explicit time stepping.
 - 'Brute' is 2D only.
-- All fields are processed at once in each step, which gives a high peak memory for many fields in 3D (about 12 GB for 37 fields on a 128^3 grid in double precision).
