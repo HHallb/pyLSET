@@ -1,0 +1,22 @@
+# Installation
+
+pyLSET requires Python 3.11 to 3.13 and the packages NumPy, SciPy, PyTorch, h5py, vtk and scikit-image.
+
+Install from the repository folder with
+
+```bash
+pip install -e .
+```
+
+Optional dependencies are available as extras.
+
+| Extra | Packages | Purpose |
+|---|---|---|
+| `fmm` | scikit-fmm | The 'FMM' method for `do_sdf()` and `do_reinitialization()` |
+| `edt` | edt | A faster multilabel Euclidean distance transform for the 'EDT' method |
+| `test` | pytest | Running the tests with pytest |
+| `docs` | mkdocs, mkdocs-material, mkdocstrings, mkdocs-jupyter | Building this documentation |
+
+For example, `pip install -e ".[fmm,edt]"`.
+
+To use a GPU, install a PyTorch build with CUDA support and set `device_type='gpu'` (the default) and `device_number` in the configuration.

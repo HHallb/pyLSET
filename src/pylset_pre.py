@@ -1,0 +1,782 @@
+# Copyright (C) 2026 Håkan Hallberg
+# SPDX-License-Identifier: GPL-3.0-or-later
+# See LICENSE file for full license text
+
+import numpy as np
+import torch
+import time
+from scipy import ndimage as ndi
+from scipy import sparse
+from scipy.spatial import cKDTree
+from typing import Union, List, Dict, Any, Optional, Sequence, Tuple
+from pylset_base import setup_base
+
+SDF_METHODS = ('EDT', 'FMM', 'FSM', 'BRUTE')
+
+class setup_pre(setup_base):
+
+    def __init__(self, domain_size: np.ndarray, ndiv: np.ndarray, config: Dict[str, Any]) -> None:
+        """
+        Initialize the pre-processing class.
+
+        Parameters
+        ----------
+        domain_size : ndarray of float, shape (ndim,)
+            Physical size of the domain along each axis.
+        ndiv : ndarray of int, shape (ndim,)
+            Number of grid points along each axis.
+        config : dict
+            Configuration parameters as key-value pairs. See the
+            [pyLSET overview](core.md) for the complete list.
+        """
+
+        # Initiate the inherited class
+        # ============================
+        super().__init__(domain_size, ndiv, config)
+
+        # Handle input arguments
+        # ======================
+        self._sdf_method          = config['sdf_method']
+        self._band_width          = config['band_width']
+        self._use_coloring        = config['use_coloring']
+        self._coloring_separation = config['coloring_separation']
+
+        # Domain bookkeeping, set by do_sdf()
+        # ===================================
+        self._domain_ids    = None # Domain IDs (labels), one per domain
+        self._domain_field  = None # Index of the level set field holding each domain
+        self._domain_mobile = None # True for domains whose level set is evolved
+        self._domain_map0   = None # Domain ID map at initialization
+
+# =====================================================================================
+
+    def set_sdf_method(self, method: str) -> None:
+        """
+        Set the default method used by `do_sdf()`.
+
+        Parameters
+        ----------
+        method : str
+            'EDT', 'FMM', 'FSM' or 'Brute'.
+        """
+        self._check_sdf_method(method)
+        self._sdf_method = method
+
+# =====================================================================================
+
+    def get_sdf_method(self) -> str:
+        """
+        Get the default method used by `do_sdf()`.
+
+        Returns
+        -------
+        method : str
+            Current default method.
+        """
+        return self._sdf_method
+
+# =====================================================================================
+
+    def set_band_width(self, band_width: Optional[float]) -> None:
+        """
+        Set the half width of the band in which level sets are kept as signed distance functions.
+
+        Outside the band, level set values are clamped to plus or minus the band
+        half width. None disables clamping.
+
+        Parameters
+        ----------
+        band_width : float or None
+            Band half width in units of the largest grid spacing.
+        """
+        self._band_width = band_width
+
+# =====================================================================================
+
+    def get_band_width(self) -> Optional[float]:
+        """
+        Get the band half width in units of the largest grid spacing.
+
+        Returns
+        -------
+        band_width : float or None
+            Band half width, or None if clamping is disabled.
+        """
+        return self._band_width
+
+# =====================================================================================
+
+    def get_domain_ids(self) -> np.ndarray:
+        """
+        Get the IDs of the domains registered by `do_sdf()`.
+
+        Returns
+        -------
+        domain_ids : ndarray of int
+            One ID per domain.
+        """
+        return self._domain_ids
+
+# =====================================================================================
+
+    def get_domain_field(self) -> np.ndarray:
+        """
+        Get the index of the level set field that holds each domain.
+
+        Without coloring this is `0, 1, 2, ...`. With coloring, several domains
+        share one field.
+
+        Returns
+        -------
+        domain_field : ndarray of int
+            Field index for each domain, in the order of `get_domain_ids()`.
+        """
+        return self._domain_field
+
+# =====================================================================================
+
+    def _check_sdf_method(self, method: str) -> str:
+        """
+        Validate a distance method name and return it in upper case.
+        """
+        m = str(method).upper()
+        if m not in SDF_METHODS:
+            raise ValueError(f"Unknown method '{method}', valid choices are 'EDT', 'FMM', 'FSM' and 'Brute'")
+        return m
+
+# =====================================================================================
+
+    def _get_band_distance(self, band_width: Optional[float] = None) -> Optional[float]:
+        """
+        Convert a band half width in grid spacings to a distance.
+        """
+        bw = self._band_width if band_width is None else band_width
+        if bw is None:
+            return None
+        return float(bw) * float(np.max(self._ddiv))
+
+# =====================================================================================
+
+    def do_sphere_labels(self, radius: float, center: Optional[Sequence[float]] = None,
+                         inside_id: int = 1, outside_id: int = 2) -> np.ndarray:
+        """
+        Generate a label array with a disk (2D) or sphere (3D) embedded in a matrix.
+
+        Parameters
+        ----------
+        radius : float
+            Radius of the disk or sphere.
+        center : sequence of float, optional
+            Center coordinates. Defaults to the center of the domain.
+        inside_id : int, optional
+            Label of the disk or sphere.
+        outside_id : int, optional
+            Label of the surrounding matrix.
+
+        Returns
+        -------
+        labels : ndarray of int, shape ndiv
+            Label array.
+        """
+        if center is None:
+            center = 0.5 * self._domain_size
+        coords = self.get_meshgrid()
+        r2 = np.zeros(self._ndiv, dtype=float)
+        for a in range(self._ndim):
+            r2 += (coords[a] - center[a]) ** 2
+        return np.where(r2 <= radius ** 2, inside_id, outside_id).astype(np.int32)
+
+# =====================================================================================
+
+    def do_voronoi_labels(self, n_grains: int, seed: Optional[int] = None) -> np.ndarray:
+        """
+        Generate a Voronoi polycrystal as a label array.
+
+        Seed points are placed at random. Periodic axes are handled by periodic
+        copies of the seeds, so grains wrap across periodic boundaries.
+
+        Parameters
+        ----------
+        n_grains : int
+            Number of grains.
+        seed : int, optional
+            Seed for the random number generator.
+
+        Returns
+        -------
+        labels : ndarray of int, shape ndiv
+            Grain IDs from 1 to `n_grains`.
+        """
+        rng = np.random.default_rng(seed)
+        points = rng.random((n_grains, self._ndim)) * self._domain_size
+        ids    = np.arange(1, n_grains + 1)
+
+        # Periodic copies of the seed points
+        shifts = [[0.0] for _ in range(self._ndim)]
+        for a in range(self._ndim):
+            if self._bc[a] == 'PERIODIC':
+                shifts[a] = [-self._domain_size[a], 0.0, self._domain_size[a]]
+        all_points = []
+        all_ids    = []
+        for shift in np.array(np.meshgrid(*shifts, indexing='ij')).reshape(self._ndim, -1).T:
+            all_points.append(points + shift)
+            all_ids.append(ids)
+        tree = cKDTree(np.vstack(all_points))
+        all_ids = np.concatenate(all_ids)
+
+        coords = np.stack([c.ravel() for c in self.get_meshgrid()], axis=1)
+        _, nearest = tree.query(coords)
+        return all_ids[nearest].reshape(self._ndiv).astype(np.int32)
+
+# =====================================================================================
+
+    def get_label_adjacency(self, labels: np.ndarray) -> np.ndarray:
+        """
+        Find pairs of labels that touch, honoring the boundary conditions.
+
+        Two labels touch if they occupy neighboring pixels or voxels, including
+        diagonal neighbors (8 neighbors in 2D and 26 in 3D). Diagonal contacts
+        are included because level set fields of domains touching at a corner
+        interact, so such domains must not share a field.
+
+        Parameters
+        ----------
+        labels : ndarray of int, shape ndiv
+            Label array.
+
+        Returns
+        -------
+        pairs : ndarray of int, shape (n_pairs, 2)
+            Unique pairs `(a, b)` with `a < b` of labels that touch.
+        """
+        offsets = [o for o in np.ndindex(*([3] * self._ndim))]
+        offsets = [np.array(o) - 1 for o in offsets]
+        # Keep one offset of each pair +o and -o
+        offsets = [o for o in offsets if any(o) and tuple(o) > tuple(-o)]
+        pairs = []
+        for o in offsets:
+            nb = labels
+            valid = np.ones(labels.shape, dtype=bool)
+            for a in range(self._ndim):
+                if o[a] == 0:
+                    continue
+                nb = np.roll(nb, -o[a], axis=a)
+                if self._bc[a] != 'PERIODIC':
+                    edge = [slice(None)] * self._ndim
+                    edge[a] = -1 if o[a] > 0 else 0
+                    valid[tuple(edge)] = False
+            diff = valid & (labels != nb)
+            if np.any(diff):
+                p = np.stack([labels[diff], nb[diff]], axis=1)
+                pairs.append(np.sort(p, axis=1))
+        if not pairs:
+            return np.zeros((0, 2), dtype=np.int64)
+        return np.unique(np.vstack(pairs), axis=0)
+
+# =====================================================================================
+
+    def do_coloring(self, labels: np.ndarray, separation: Optional[int] = None,
+                    immobile_ids: Optional[Sequence[int]] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Assign domains to a small number of level set fields by graph coloring.
+
+        Two domains may share a field only if their distance in the adjacency
+        graph exceeds `separation`. With `separation = 1` neighbors get different
+        fields, with `separation = 2` also neighbors of neighbors do, and so on.
+        Mobile and immobile domains are colored separately so that they never
+        share a field. Greedy coloring in order of decreasing degree is used.
+
+        Parameters
+        ----------
+        labels : ndarray of int, shape ndiv
+            Label array.
+        separation : int, optional
+            Minimum graph distance between domains sharing a field minus one.
+            Defaults to the configuration value `coloring_separation`.
+        immobile_ids : sequence of int, optional
+            IDs of immobile domains.
+
+        Returns
+        -------
+        domain_ids : ndarray of int
+            Sorted domain IDs.
+        domain_field : ndarray of int
+            Field index for each domain. Fields of mobile domains come first.
+
+        Notes
+        -----
+        Dynamic recoloring during the evolution is not implemented yet. Grains
+        sharing a field can therefore coalesce if they come close during a
+        simulation. A larger `separation` delays this.
+        """
+        if separation is None:
+            separation = self._coloring_separation
+        separation = max(int(separation), 1)
+        domain_ids = np.unique(labels)
+        n = domain_ids.size
+        index_of = {d: i for i, d in enumerate(domain_ids)}
+        immobile = np.zeros(n, dtype=bool)
+        if immobile_ids is not None:
+            for d in immobile_ids:
+                if d in index_of:
+                    immobile[index_of[d]] = True
+
+        # Adjacency matrix and its power for the separation criterion
+        pairs = self.get_label_adjacency(labels)
+        if pairs.shape[0] > 0:
+            rows = np.searchsorted(domain_ids, pairs[:, 0])
+            cols = np.searchsorted(domain_ids, pairs[:, 1])
+            adj = sparse.coo_matrix((np.ones(rows.size), (rows, cols)), shape=(n, n)).tocsr()
+            adj = ((adj + adj.T) > 0).astype(np.int32)
+        else:
+            adj = sparse.csr_matrix((n, n), dtype=np.int32)
+        conflict = adj.copy()
+        power = adj.copy()
+        for _ in range(separation - 1):
+            power = ((power @ adj) > 0).astype(np.int32)
+            conflict = ((conflict + power) > 0).astype(np.int32)
+        conflict.setdiag(0)
+        conflict.eliminate_zeros()
+        conflict = conflict.tolil()
+
+        # Greedy coloring, mobile and immobile domains separately
+        domain_field = np.full(n, -1, dtype=np.int64)
+        n_fields = 0
+        for group in (np.flatnonzero(~immobile), np.flatnonzero(immobile)):
+            if group.size == 0:
+                continue
+            degree = np.array([len(conflict.rows[i]) for i in group])
+            order = group[np.argsort(-degree, kind='stable')]
+            local = {}
+            for i in order:
+                used = {local[j] for j in conflict.rows[i] if j in local}
+                c = 0
+                while c in used:
+                    c += 1
+                local[i] = c
+            for i, c in local.items():
+                domain_field[i] = n_fields + c
+            n_fields += max(local.values()) + 1
+        return domain_ids, domain_field
+
+# =====================================================================================
+
+    def _register_domains(self, labels: np.ndarray, immobile_ids: Optional[Sequence[int]],
+                          use_coloring: bool) -> None:
+        """
+        Register domain IDs, field assignment and mobile flags for a label array.
+        """
+        if use_coloring:
+            domain_ids, domain_field = self.do_coloring(labels, immobile_ids=immobile_ids)
+        else:
+            domain_ids   = np.unique(labels)
+            domain_field = np.arange(domain_ids.size)
+        mobile = np.ones(domain_ids.size, dtype=bool)
+        if immobile_ids is not None:
+            mobile[np.isin(domain_ids, np.asarray(immobile_ids))] = False
+        self._domain_ids    = domain_ids
+        self._domain_field  = domain_field
+        self._domain_mobile = mobile
+        self._domain_map0   = np.asarray(labels).copy()
+
+# =====================================================================================
+
+    def do_sdf(self, labels: np.ndarray, method: Optional[str] = None, band_width: Optional[float] = None,
+               immobile_ids: Optional[Sequence[int]] = None, use_coloring: Optional[bool] = None) -> np.ndarray:
+        """
+        Generate signed distance fields from a pixel (2D) or voxel (3D) label array.
+
+        Each distinct value in `labels` defines one domain (grain, particle or
+        other region). The returned fields are positive inside, zero on and
+        negative outside the domain boundary. Values are taken at pixel or voxel
+        centers and boundaries lie on the faces between pixels or voxels with
+        different labels, so a voxel next to a boundary gets the value `+h/2` or
+        `-h/2` for a boundary normal to a grid axis.
+
+        Calling this function also registers the domains (IDs, field assignment
+        and mobile flags) in the simulation object.
+
+        Parameters
+        ----------
+        labels : ndarray of int, shape ndiv
+            Domain ID of each pixel or voxel, for example a grain map from
+            diffraction contrast tomography.
+        method : str, optional
+            'EDT' (exact Euclidean distance transform), 'FMM' (fast marching,
+            requires scikit-fmm), 'FSM' (fast sweeping) or 'Brute' (exact distance
+            to the extracted boundary, 2D only so far). Defaults to the
+            configuration value `sdf_method`.
+        band_width : float, optional
+            Half width, in units of the largest grid spacing, beyond which values
+            are clamped. Defaults to the configuration value `band_width`.
+        immobile_ids : sequence of int, optional
+            IDs of domains whose level sets are immobile, for example free
+            surfaces, particles or inclusions.
+        use_coloring : bool, optional
+            Group domains that are not neighbors in shared fields
+            (`do_coloring()`). Defaults to the configuration value `use_coloring`.
+
+        Returns
+        -------
+        phi : ndarray of float, shape (n_fields, *ndiv)
+            Signed distance fields, one per field.
+
+        Raises
+        ------
+        ValueError
+            If the shape of `labels` does not match the grid.
+        """
+        if self._verbose:
+            tstart = time.time()
+        labels = np.asarray(labels)
+        if tuple(labels.shape) != tuple(self._ndiv):
+            raise ValueError(f"labels must have shape {tuple(self._ndiv)}, got {labels.shape}")
+        method = self._check_sdf_method(self._sdf_method if method is None else method)
+        if use_coloring is None:
+            use_coloring = self._use_coloring
+        band = self._get_band_distance(band_width)
+
+        self._register_domains(labels, immobile_ids, use_coloring)
+        n_fields = int(self._domain_field.max()) + 1
+        phi = np.empty((n_fields, *self._ndiv), dtype=self._dtype_cpu)
+        for k in range(n_fields):
+            ids_k = self._domain_ids[self._domain_field == k]
+            mask  = np.isin(labels, ids_k)
+            if method == 'EDT':
+                phi[k] = self._get_sdf_edt(mask, band)
+            else:
+                phi0 = np.where(mask, 0.5, -0.5)
+                phi[k] = self.get_sdf_from_field(phi0, method=method, band=band)
+
+        if self._verbose:
+            print(f'Time to generate {n_fields} signed distance fields ({method}): {time.time() - tstart:.3f} s')
+        return phi
+
+# =====================================================================================
+
+    def get_sdf_from_field(self, phi0: Union[np.ndarray, torch.Tensor], method: str = 'FSM',
+                           band: Optional[float] = None) -> np.ndarray:
+        """
+        Compute the signed distance function to the zero contour of a field.
+
+        The zero contour is located by linear interpolation between neighboring
+        grid points, so subgrid information in `phi0` is kept. This function is
+        used both for initialization and for reinitialization.
+
+        Parameters
+        ----------
+        phi0 : ndarray or torch.Tensor, shape ndiv
+            Field whose zero contour defines the interface. Positive inside.
+        method : str, optional
+            'FMM', 'FSM' or 'Brute'.
+        band : float, optional
+            Distance beyond which values are clamped. None gives full fields.
+
+        Returns
+        -------
+        phi : ndarray of float, shape ndiv
+            Signed distance function.
+        """
+        method = self._check_sdf_method(method)
+        if isinstance(phi0, torch.Tensor):
+            phi0 = phi0.detach().cpu().numpy()
+        phi0 = np.asarray(phi0, dtype=float)
+        if method == 'FMM':
+            phi = self._get_sdf_fmm(phi0, band)
+        elif method == 'FSM':
+            phi = self.to_host(self._get_sdf_fsm(self.to_device(phi0)))
+        elif method == 'BRUTE':
+            phi = self._get_sdf_brute(phi0, band)
+        else:
+            raise ValueError("The 'EDT' method needs a binary mask and is only available in do_sdf()")
+        if band is not None:
+            np.clip(phi, -band, band, out=phi)
+        return phi.astype(self._dtype_cpu, copy=False)
+
+# =====================================================================================
+
+    def _get_pad_width(self, band: Optional[float]) -> List[Tuple[int, int]]:
+        """
+        Padding widths for periodic axes, used by methods without native periodicity.
+        """
+        pads = []
+        for a in range(self._ndim):
+            if self._bc[a] == 'PERIODIC':
+                if band is None:
+                    p = int(self._ndiv[a] // 2)
+                else:
+                    p = int(min(self._ndiv[a] // 2, np.ceil(band / self._ddiv[a]) + 2))
+                pads.append((p, p))
+            else:
+                pads.append((0, 0))
+        return pads
+
+# =====================================================================================
+
+    def _crop(self, array: np.ndarray, pads: List[Tuple[int, int]]) -> np.ndarray:
+        """
+        Remove padding added by `_get_pad_width()`.
+        """
+        sl = tuple(slice(p0, array.shape[a] - p1) for a, (p0, p1) in enumerate(pads))
+        return array[sl]
+
+# =====================================================================================
+
+    def _get_sdf_edt(self, mask: np.ndarray, band: Optional[float]) -> np.ndarray:
+        """
+        Signed distance from a binary mask by an exact Euclidean distance transform.
+
+        The transform gives distances between pixel or voxel centers. Half a grid
+        spacing is subtracted so that the zero level lies on the faces between
+        pixels or voxels. With unequal grid spacings, half of the smallest spacing
+        is used, which is approximate.
+        """
+        big = float(np.sum(self._domain_size))
+        if mask.all():
+            return np.full(mask.shape, big if band is None else band)
+        if not mask.any():
+            return np.full(mask.shape, -big if band is None else -band)
+        pads = self._get_pad_width(band)
+        m = np.pad(mask, pads, mode='wrap') if any(p[0] for p in pads) else mask
+        try:
+            import edt as edt_module
+            d_in  = edt_module.edt(m.astype(np.uint8), anisotropy=tuple(self._ddiv), black_border=False)
+            d_out = edt_module.edt((~m).astype(np.uint8), anisotropy=tuple(self._ddiv), black_border=False)
+        except ImportError:
+            d_in  = ndi.distance_transform_edt(m, sampling=self._ddiv)
+            d_out = ndi.distance_transform_edt(~m, sampling=self._ddiv)
+        half = 0.5 * float(np.min(self._ddiv))
+        phi = np.where(m, d_in - half, -(d_out - half))
+        phi = self._crop(phi, pads)
+        if band is not None:
+            np.clip(phi, -band, band, out=phi)
+        return phi
+
+# =====================================================================================
+
+    def _get_sdf_fmm(self, phi0: np.ndarray, band: Optional[float]) -> np.ndarray:
+        """
+        Signed distance by the fast marching method of scikit-fmm.
+        """
+        try:
+            import skfmm
+        except ImportError as e:
+            raise ImportError("The 'FMM' method requires scikit-fmm. Install with 'pip install scikit-fmm'.") from e
+        narrow = 0.0 if band is None else float(band) + float(np.max(self._ddiv))
+        phi = skfmm.distance(phi0, dx=[float(h) for h in self._ddiv], order=2,
+                             narrow=narrow, periodic=self.get_periodic())
+        if np.ma.isMaskedArray(phi):
+            fill = band if band is not None else float(np.sum(self._domain_size))
+            phi = np.where(phi.mask, np.sign(phi0) * fill, phi.data)
+        return np.asarray(phi, dtype=float)
+
+# =====================================================================================
+
+    def _get_interface_distance(self, phi0: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Distance to the zero contour at grid points next to it.
+
+        Along each axis, a sign change to a neighbor gives the crossing distance
+        `h*phi0/(phi0 - phi0_neighbor)` by linear interpolation. The smallest
+        distance per axis is combined as `(sum_k 1/d_k^2)^(-1/2)` (as in
+        scikit-fmm and Jaiswal et al.). Points without a sign change get infinity.
+
+        Returns
+        -------
+        d : torch.Tensor
+            Unsigned distance at points next to the zero contour, infinity elsewhere.
+        frozen : torch.Tensor
+            True at points next to the zero contour.
+        """
+        inv2 = torch.zeros_like(phi0)
+        frozen = phi0 == 0
+        for a in range(self._ndim):
+            h = float(self._ddiv[a])
+            dk = torch.full_like(phi0, float('inf'))
+            for step in (-1, 1):
+                nb = self.get_shifted(phi0, a, step)
+                cross = (phi0 * nb < 0) | ((nb == 0) & (phi0 != 0))
+                dist = h * phi0 / torch.where(cross, phi0 - nb, torch.ones_like(phi0))
+                dk = torch.where(cross, torch.minimum(dk, torch.abs(dist)), dk)
+            has = torch.isfinite(dk)
+            frozen = frozen | has
+            inv2 = inv2 + torch.where(has, 1.0 / torch.clamp(dk, min=1.0e-12) ** 2, torch.zeros_like(dk))
+        d = torch.where(inv2 > 0, 1.0 / torch.sqrt(torch.clamp(inv2, min=1.0e-300)), torch.full_like(phi0, float('inf')))
+        d = torch.where(phi0 == 0, torch.zeros_like(d), d)
+        return d, frozen
+
+# =====================================================================================
+
+    def _get_hyperplane_order(self, device: torch.device) -> Tuple[torch.Tensor, np.ndarray]:
+        """
+        Flat grid indices sorted by `i + j (+ k)` and the start offset of each hyperplane.
+        """
+        key = ('hyperplanes', str(device))
+        cached = self._mirror_index_cache.get(key)
+        if cached is not None:
+            return cached
+        level = np.zeros(self._ndiv, dtype=np.int64)
+        for a, c in enumerate(np.meshgrid(*[np.arange(n) for n in self._ndiv], indexing='ij')):
+            level += c
+        level = level.ravel()
+        order = np.argsort(level, kind='stable')
+        counts = np.bincount(level, minlength=int(level.max()) + 1)
+        offsets = np.concatenate([[0], np.cumsum(counts)])
+        result = (torch.as_tensor(order, dtype=torch.long, device=device), offsets)
+        self._mirror_index_cache[key] = result
+        return result
+
+# =====================================================================================
+
+    def _get_neighbor_flat(self, idx: torch.Tensor, coords: List[torch.Tensor], axis: int, step: int,
+                           strides: List[int]) -> torch.Tensor:
+        """
+        Flat index of the neighbor of `idx` along `axis`, honoring the boundary condition.
+        """
+        n = int(self._ndiv[axis])
+        c = coords[axis] + step
+        if self._bc[axis] == 'PERIODIC':
+            c = torch.remainder(c, n)
+        else:
+            c = torch.clamp(c, 0, n - 1)
+        return idx + (c - coords[axis]) * strides[axis]
+
+# =====================================================================================
+
+    def _solve_eikonal_local(self, a_vals: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        """
+        Solve the Godunov upwind update `sum_k ((u - a_k)^+ / h_k)^2 = 1` pointwise.
+
+        Parameters
+        ----------
+        a_vals : torch.Tensor, shape (ndim, n)
+            Smallest neighbor value along each axis.
+        h : torch.Tensor, shape (ndim,)
+            Grid spacing along each axis.
+
+        Returns
+        -------
+        u : torch.Tensor, shape (n,)
+            Updated values (infinity where all neighbors are infinite).
+        """
+        a_sorted, perm = torch.sort(a_vals, dim=0)
+        h_sorted = h[perm]
+        inv = 1.0 / h_sorted ** 2
+        u = a_sorted[0] + h_sorted[0]
+        s1 = torch.zeros_like(u)
+        s2 = torch.zeros_like(u)
+        s0 = torch.zeros_like(u)
+        for m in range(a_sorted.shape[0]):
+            am = a_sorted[m]
+            use = torch.isfinite(am) & ((m == 0) | (u > am))
+            am_f = torch.where(use, am, torch.zeros_like(am))
+            s0 = s0 + torch.where(use, inv[m], torch.zeros_like(am))
+            s1 = s1 + torch.where(use, am_f * inv[m], torch.zeros_like(am))
+            s2 = s2 + torch.where(use, am_f * am_f * inv[m], torch.zeros_like(am))
+            if m == 0:
+                continue
+            disc = s1 * s1 - s0 * (s2 - 1.0)
+            u_new = (s1 + torch.sqrt(torch.clamp(disc, min=0.0))) / torch.clamp(s0, min=1.0e-300)
+            u = torch.where(use, u_new, u)
+        return u
+
+# =====================================================================================
+
+    def _get_sdf_fsm(self, phi0: torch.Tensor, max_iter: int = 20, tol: float = 1.0e-10) -> torch.Tensor:
+        """
+        Signed distance by the fast sweeping method (Zhao 2005).
+
+        Points next to the zero contour are initialized by linear interpolation
+        and kept fixed. The remaining points are updated by Gauss–Seidel sweeps in
+        all `2^ndim` diagonal orderings. Within each ordering, all points on a
+        hyperplane `i + j (+ k) = const` are independent and are updated together
+        (Detrixhe, Gibou and Min 2013), which vectorizes on CPU and GPU. Sweeps are
+        repeated until the field stops changing, which also handles periodic axes.
+        """
+        d, frozen = self._get_interface_distance(phi0)
+        shape = tuple(int(n) for n in self._ndiv)
+        strides = [int(np.prod(shape[a + 1:])) for a in range(self._ndim)]
+        order, offsets = self._get_hyperplane_order(phi0.device)
+        h = torch.as_tensor(self._ddiv, dtype=phi0.dtype, device=phi0.device)
+
+        d_flat      = d.reshape(-1).clone()
+        frozen_flat = frozen.reshape(-1)
+        n_levels    = len(offsets) - 1
+        orientations = np.array(np.meshgrid(*[[1, -1]] * self._ndim, indexing='ij')).reshape(self._ndim, -1).T
+
+        for it in range(max_iter):
+            d_old = d_flat.clone()
+            for orient in orientations:
+                # Flip the axes with negative orientation, sweep forward, flip back
+                flip_dims = [a for a in range(self._ndim) if orient[a] < 0]
+                work = torch.flip(d_flat.reshape(shape), dims=flip_dims).reshape(-1) if flip_dims else d_flat
+                fz   = torch.flip(frozen_flat.reshape(shape), dims=flip_dims).reshape(-1) if flip_dims else frozen_flat
+                for lev in range(n_levels):
+                    idx = order[offsets[lev]:offsets[lev + 1]]
+                    coords = []
+                    rem = idx
+                    for a in range(self._ndim):
+                        coords.append(torch.div(rem, strides[a], rounding_mode='floor'))
+                        rem = rem - coords[a] * strides[a]
+                    a_vals = torch.stack([torch.minimum(work[self._get_neighbor_flat(idx, coords, a, -1, strides)],
+                                                        work[self._get_neighbor_flat(idx, coords, a, 1, strides)])
+                                          for a in range(self._ndim)])
+                    u = self._solve_eikonal_local(a_vals, h)
+                    cur = work[idx]
+                    work[idx] = torch.where(fz[idx], cur, torch.minimum(cur, u))
+                if flip_dims:
+                    d_flat = torch.flip(work.reshape(shape), dims=flip_dims).reshape(-1)
+                else:
+                    d_flat = work
+            change = torch.max(torch.abs(torch.nan_to_num(d_flat - d_old, nan=0.0, posinf=0.0, neginf=0.0)))
+            if float(change) <= tol:
+                break
+        d = d_flat.reshape(shape)
+        big = float(np.sum(self._domain_size))
+        d = torch.where(torch.isfinite(d), d, torch.full_like(d, big))
+        return torch.where(phi0 >= 0, d, -d)
+
+# =====================================================================================
+
+    def _get_sdf_brute(self, phi0: np.ndarray, band: Optional[float]) -> np.ndarray:
+        """
+        Signed distance by exact distances to the extracted zero contour (2D only).
+
+        The zero contour is extracted by marching squares and discretized into
+        line segments. For each grid point the nearest segments are found with a
+        kd tree on the segment midpoints and the exact point to segment distance
+        is evaluated (Hallberg 2013, Shakoor et al. 2015).
+        """
+        if self._ndim != 2:
+            raise NotImplementedError("The 'Brute' method is only implemented in 2D so far")
+        from skimage import measure
+        pads = self._get_pad_width(band)
+        f = np.pad(phi0, pads, mode='wrap') if any(p[0] for p in pads) else phi0
+        contours = measure.find_contours(f, 0.0)
+        if len(contours) == 0:
+            big = float(np.sum(self._domain_size)) if band is None else band
+            return np.where(phi0 >= 0, big, -big)
+        segs = []
+        for c in contours:
+            if c.shape[0] >= 2:
+                segs.append(np.stack([c[:-1], c[1:]], axis=1))
+        segs = np.concatenate(segs, axis=0)                       # (n_seg, 2 points, 2 coords), index space
+        segs = (segs + 0.5) * self._ddiv                          # physical coordinates of cell centers
+        p0 = segs[:, 0, :]
+        p1 = segs[:, 1, :]
+        mid = 0.5 * (p0 + p1)
+        tree = cKDTree(mid)
+        grids = np.meshgrid(*[(np.arange(f.shape[a]) + 0.5) * self._ddiv[a] for a in range(2)], indexing='ij')
+        pts = np.stack([g.ravel() for g in grids], axis=1)
+        k = min(12, mid.shape[0])
+        _, nn = tree.query(pts, k=k)
+        nn = nn.reshape(pts.shape[0], -1)
+        a = p0[nn]
+        b = p1[nn]
+        ab = b - a
+        ap = pts[:, None, :] - a
+        t = np.clip(np.sum(ap * ab, axis=2) / np.maximum(np.sum(ab * ab, axis=2), 1.0e-300), 0.0, 1.0)
+        closest = a + t[..., None] * ab
+        dist = np.sqrt(np.min(np.sum((pts[:, None, :] - closest) ** 2, axis=2), axis=1)).reshape(f.shape)
+        phi = np.where(f >= 0, dist, -dist)
+        return self._crop(phi, pads)

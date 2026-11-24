@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pylset"
+version = "0.0.1"
+authors = [
+  { name="Håkan Hallberg", email="hakan.hallb@protonmail.com" },
+]
+keywords = ["level set", "grain growth", "microstructure", "simulation", "gpu"]
+description = "A Python Package for Level Set Simulations of Microstructure Evolution"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+    "Development Status :: 2 - Pre-Alpha"
+]
+license = "GPL-3.0-or-later"
+
+dependencies = [
+    "numpy",
+    "scipy",
+    "torch",
+    "h5py",
+    "vtk",
+    "scikit-image",
+]
+
+[project.optional-dependencies]
+fmm = [
+    "scikit-fmm",
+]
+edt = [
+    "edt",
+]
+test = [
+    "pytest",
+]
+docs = [
+    "mkdocs",
+    "mkdocs-material",
+    "mkdocstrings[python]",
+    "mkdocs-jupyter",
+]
+
+[project.urls]
+Homepage = "https://github.com/HHallb/pyLSET"
+Repository = "https://github.com/HHallb/pyLSET"
