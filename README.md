@@ -10,17 +10,18 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - Periodic or mirror boundary conditions, set independently along each axis.
 - One signed distance function `phi` per domain, positive inside, or optional coloring that stores domains that are not neighbors in shared fields to reduce memory use, with dynamic recoloring that prevents domains sharing a field from merging.
 - Signed distance fields from pixel or voxel label arrays (for example grain maps from diffraction contrast tomography) with the methods 'EDT', 'FMM', 'FSM' and 'Brute'.
-- Curvature driven evolution with explicit strong stability preserving Runge–Kutta schemes and an automatic time step, with interface mobility and interface energy given as constants or local fields.
-- Reinitialization by the reinitialization equation with a subcell fix ('PDE'), fast sweeping ('FSM'), fast marching ('FMM') or exact distances to the extracted interface ('Brute').
-- Interaction correction of voids and overlaps ('MBO' and 'Losasso').
-- A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions.
+- Curvature driven evolution with explicit strong stability preserving Runge–Kutta schemes and an automatic time step.
+- Interface mobility and energy as constants, fields or functions of the two domains and the interface normal, with neighbor identification at junctions, misorientation utilities (Read–Shockley energy, sigmoidal mobility) and 'heterogeneous', 'gradient' and 'stiffness' (inclination dependent, 2D) formulations.
+- Reinitialization by a second order reinitialization equation with subcell resolution ('PDE'), fast sweeping ('FSM'), fast marching ('FMM') or exact distances to the extracted interface ('Brute').
+- Interaction correction of voids and overlaps by projection ('MBO', 'Losasso') or by source terms ('Lagrange' with a global multiplier, 'Source' with per domain weights).
+- A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a zero flux (90 degree) contact condition where interfaces meet immobile surfaces.
 - CPU or GPU execution and selectable floating point precision.
 - Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for ParaView, and a pyLSET HDF5 format.
 
 ## Planned
 
-- Source term interaction corrections with a global Lagrange multiplier or per grain amplitudes, needed for heterogeneous interface energies.
-- Anisotropic (misorientation and inclination dependent) interface energy and mobility, stored energy driving forces and contact conditions at immobile surfaces.
+- Quantitative validation of junction angles for unequal interface energies, inclination dependence in 3D and contact angles other than 90 degrees.
+- Stored energy driving forces.
 - A semi implicit or spectral option for curvature flow.
 - Sparse storage for large 3D data sets.
 - A finite element discretization (`pylset_mesh.py`).
@@ -46,8 +47,9 @@ sim.set_phi(sim.do_sdf(labels))
 
 for step in range(1, 2001):
     sim.do_step_update()
-    sim.do_interaction_correction()
     if step % 20 == 0:
+        sim.do_reinitialization()
+        sim.do_interaction_correction()
         sim.do_reinitialization()
         sim.do_recoloring()
 

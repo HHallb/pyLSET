@@ -596,3 +596,123 @@ class setup_base(setup_grid):
         if self._ndim != 3:
             raise ValueError("get_smooth_volume() is for 3D grids, use get_smooth_area() in 2D")
         return self._get_smooth_measure(phi, width)
+
+# =====================================================================================
+
+    def get_cubic_symmetry_operators(self) -> np.ndarray:
+        """
+        The 24 proper rotations of the cubic point group.
+
+        Returns
+        -------
+        ops : ndarray, shape (24, 3, 3)
+            Rotation matrices.
+        """
+        ops = []
+        for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+            for signs in np.array(np.meshgrid([1, -1], [1, -1], [1, -1], indexing='ij')).reshape(3, -1).T:
+                m = np.zeros((3, 3))
+                for r in range(3):
+                    m[r, perm[r]] = signs[r]
+                if np.isclose(np.linalg.det(m), 1.0):
+                    ops.append(m)
+        return np.array(ops)
+
+# =====================================================================================
+
+    def get_misorientation_angle(self, orientation_a: np.ndarray, orientation_b: np.ndarray,
+                                 symmetry: Union[str, int] = 'cubic') -> np.ndarray:
+        """
+        Misorientation angle between pairs of crystal orientations.
+
+        In 2D, orientations are angles (radians) and `symmetry` is the n-fold
+        rotational symmetry of the crystal (an integer, for example 4 or 6, or
+        'none'). In 3D, orientations are rotation matrices and `symmetry` is
+        'cubic' or 'none'.
+
+        Parameters
+        ----------
+        orientation_a, orientation_b : ndarray
+            Shape (n,) of angles in 2D, or (n, 3, 3) of rotation matrices in 3D.
+        symmetry : str or int, optional
+            Crystal symmetry, see above.
+
+        Returns
+        -------
+        theta : ndarray, shape (n,)
+            Misorientation angle in radians, the smallest over symmetry equivalents.
+        """
+        a = np.asarray(orientation_a, dtype=float)
+        b = np.asarray(orientation_b, dtype=float)
+        if a.ndim == 1:
+            d = np.abs(a - b)
+            fold = 1 if str(symmetry).lower() == 'none' else int(symmetry)
+            period = 2.0 * np.pi / fold
+            d = np.mod(d, period)
+            return np.minimum(d, period - d)
+        delta = np.einsum('nij,nkj->nik', a, b)                      # R_a R_b^T
+        ops = np.eye(3)[None] if str(symmetry).lower() == 'none' else self.get_cubic_symmetry_operators()
+        traces = np.einsum('sij,nji->ns', ops, delta)                   # tr(S R_a R_b^T)
+        cos_theta = np.clip((np.max(traces, axis=1) - 1.0) / 2.0, -1.0, 1.0)
+        return np.arccos(cos_theta)
+
+# =====================================================================================
+
+    def get_read_shockley_energy(self, theta: np.ndarray, energy_max: float = 1.0,
+                                 theta_max: float = np.radians(15.0), energy_min: float = 0.0) -> np.ndarray:
+        """
+        Read–Shockley interface energy as a function of misorientation.
+
+        `gamma = energy_max (theta/theta_max)(1 - ln(theta/theta_max))` for
+        `theta < theta_max` and `energy_max` above (Read and Shockley 1950). A
+        lower bound `energy_min` avoids vanishing energies of nearly coincident
+        orientations.
+
+        Parameters
+        ----------
+        theta : ndarray
+            Misorientation angle in radians.
+        energy_max : float, optional
+            Energy of high angle boundaries.
+        theta_max : float, optional
+            Transition angle in radians, 15 degrees by default.
+        energy_min : float, optional
+            Lower bound of the energy.
+
+        Returns
+        -------
+        gamma : ndarray
+            Interface energy.
+        """
+        x = np.clip(np.asarray(theta, dtype=float) / theta_max, 1.0e-12, None)
+        gamma = np.where(x < 1.0, energy_max * x * (1.0 - np.log(x)), energy_max)
+        return np.maximum(gamma, energy_min)
+
+# =====================================================================================
+
+    def get_sigmoidal_mobility(self, theta: np.ndarray, mobility_max: float = 1.0,
+                               theta_max: float = np.radians(15.0), b: float = 5.0, n: float = 4.0) -> np.ndarray:
+        """
+        Sigmoidal interface mobility as a function of misorientation.
+
+        `mu = mobility_max (1 - exp(-b (theta/theta_max)^n))`, which gives low
+        mobility for low angle boundaries (Huang and Humphreys 2000).
+
+        Parameters
+        ----------
+        theta : ndarray
+            Misorientation angle in radians.
+        mobility_max : float, optional
+            Mobility of high angle boundaries.
+        theta_max : float, optional
+            Transition angle in radians, 15 degrees by default.
+        b, n : float, optional
+            Shape parameters, 5 and 4 by default.
+
+        Returns
+        -------
+        mu : ndarray
+            Interface mobility.
+        """
+        x = np.asarray(theta, dtype=float) / theta_max
+        return mobility_max * (1.0 - np.exp(-b * x ** n))

@@ -20,10 +20,11 @@ sim.set_phi(phi)
 # Time stepping
 for step in range(1, 2001):
     sim.do_step_update()
-    sim.do_interaction_correction()
     if step % 20 == 0:
+        sim.do_reinitialization()      # the correction needs signed distance functions
+        sim.do_interaction_correction()
         sim.do_reinitialization()
-        sim.do_recoloring()          # keeps grains sharing a field from merging
+        sim.do_recoloring()            # keeps grains sharing a field from merging
 
 # Output for ParaView and in HDF5 format
 sim.write_vtk_image('grains', [sim.get_phi_max(), sim.get_domain_map()], ['phi_max', 'grain_id'])
@@ -32,3 +33,18 @@ sim.save_hdf5('grains')
 ```
 
 Domains whose level sets should not evolve, such as particles or free surfaces, are given with `immobile_ids` in `do_sdf()`.
+
+Interface energy and mobility can depend on the two domains and the interface normal.
+
+```python
+import numpy as np
+rng = np.random.default_rng(1)
+orient = rng.uniform(0.0, np.pi / 2.0, size=len(sim.get_domain_ids()))
+sim.set_domain_orientations(orient)
+
+def energy(a, b, n):
+    theta = sim.get_misorientation_angle(sim.get_domain_orientations(a), sim.get_domain_orientations(b), symmetry=4)
+    return sim.get_read_shockley_energy(theta, energy_min=0.1)
+
+sim.set_interface_energy(energy)   # evaluated by do_property_update(), call it with the reinitialization
+```

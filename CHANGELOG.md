@@ -11,16 +11,19 @@ First code skeleton.
 - `do_sdf()` with the methods 'EDT' (default), 'FMM' (scikit-fmm), 'FSM' (vectorized hyperplane fast sweeping) and 'Brute' (2D), with values at cell centers and boundaries on cell faces.
 - Graph coloring of domains with a selectable separation (corner contacts count as neighbors), with mobile and immobile domains in separate fields, and dynamic recoloring (`do_recoloring()`) with a coalescence warning in `get_domain_map()`.
 - Explicit time integration of curvature flow ('euler', 'rk2', 'rk3'), 'full' and 'laplacian' curvature forms, scalar or field valued interface mobility and interface energy (`interface_mobility`, `interface_energy`).
-- `do_reinitialization()` with 'PDE' (Russo–Smereka subcell fix), 'FSM', 'FMM' and 'Brute'.
-- `do_interaction_correction()` with 'MBO' and 'Losasso', and void and overlap reporting.
+- `do_reinitialization()` with 'PDE' (second order with subcell resolution, du Chéné, Min and Gibou 2008), 'FSM', 'FMM' and 'Brute'.
+- `do_interaction_correction()` with 'MBO' and 'Losasso', and source term corrections 'Lagrange' (Zhao et al. 1996) and 'Source' (Li and Bernacki 2025) with per domain weights, and void and overlap reporting.
+- Interface energy and mobility as functions of the two domains and the normal, neighbor identification at junctions (`get_interface_neighbors()`), `do_property_update()`, domain orientations, misorientation angles (2D and cubic 3D), Read–Shockley energy and sigmoidal mobility, and the 'heterogeneous', 'gradient' and 'stiffness' (2D) formulations.
+- Zero flux (90 degree) contact condition where interfaces meet immobile domains (`contact_condition`).
 - A mobile or immobile flag per domain.
 - Domain ID maps (with coloring resolved by connected components), domain volumes.
 - Batched processing of level set fields (`field_batch_size`) in the time step, interaction correction and void count, to limit GPU memory.
 - `get_heaviside_smoothed()`, `get_smooth_area()` (2D) and `get_smooth_volume()` (3D) for the area or volume enclosed by a level set.
 - VTK output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`), and pyLSET HDF5 save and load.
-- Unit tests (24), run on CPU and GPU in double and single precision, and the example notebook `ex01_basic_2d.ipynb`.
+- Unit tests (32), run on CPU and GPU in double and single precision, and the example notebook `ex01_basic_2d.ipynb`.
 
 ### Known limitations
 
-- Each reinitialization moves interfaces by an amount of order `h^2 kappa`. Reinitializing every 10 to 20 steps is recommended with explicit time stepping.
+- The interaction correction must be applied to reinitialized fields. The recommended loop reinitializes, corrects and reinitializes every 10 to 20 steps.
+- Junction angles with unequal interface energies move in the right direction with all formulations but did not reach the Young angle in the tests so far.
 - 'Brute' is 2D only.

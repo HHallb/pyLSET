@@ -177,6 +177,21 @@ class test_reinitialization(unittest.TestCase):
         distortion = 0.4 + 1.2 * x / sim.get_domain_size()[0]
         return exact, exact * distortion
 
+    def test_pde_reinit_drift_is_second_order(self):
+        # The zero contour must move less than 3e-4 grid spacings per call for a circle of radius 16
+        from skimage import measure
+        def contour_area(f):
+            c = max(measure.find_contours(f, 0.0), key=len)
+            return 0.5 * abs(np.dot(c[:, 0], np.roll(c[:, 1], 1)) - np.dot(c[:, 1], np.roll(c[:, 0], 1)))
+        sim = make_sim([64.0, 64.0], [64, 64], band_width=6.0)
+        x, y = sim.get_meshgrid()
+        exact = np.clip(16.0 - np.sqrt((x - 32.1) ** 2 + (y - 31.7) ** 2), -6.0, 6.0)
+        sim.set_phi(np.stack([exact, -exact]))
+        for _ in range(10):
+            sim.do_reinitialization(method='PDE')
+        drift = (contour_area(sim.get_phi()[0]) - contour_area(exact)) / (2.0 * np.pi * 16.0) / 10.0
+        self.assertLess(abs(drift), 3.0e-4)
+
     def test_reinit_methods(self):
         R, c = 14.2, (32.3, 31.8)
         for method in ['PDE', 'FSM', 'Brute'] + (['FMM'] if HAVE_SKFMM else []):
@@ -281,11 +296,114 @@ class test_interaction_correction(unittest.TestCase):
         res = sim.do_interaction_correction(method='Losasso', report=True)
         self.assertEqual(res['overlap_after'], 0.0)
 
-    def test_planned_corrections_raise(self):
-        sim = make_sim([16.0, 16.0], [16, 16])
-        sim.set_phi(sim.do_sdf(sim.do_sphere_labels(4.0)))
-        with self.assertRaises(NotImplementedError):
-            sim.do_interaction_correction(method='Lagrange')
+    def test_source_corrections_keep_partition(self):
+        # The 'Source' and 'Lagrange' corrections act through source terms and must
+        # keep voids and overlaps small during grain growth
+        for method in ('SOURCE', 'LAGRANGE'):
+            sim = make_sim([64.0, 64.0], [64, 64], correction_method=method)
+            sim.set_phi(sim.do_sdf(sim.do_voronoi_labels(20, seed=6)))
+            while sim.get_time() < 50.0:
+                sim.do_step_update()
+                sim.do_interaction_correction()
+                if sim.get_step() % 20 == 0:
+                    sim.do_reinitialization()
+            void, overlap = sim.get_void_overlap()
+            # Without any correction about 95 percent of this domain is void at t = 50. One
+            # global Lagrange multiplier leaves small voids at junctions (Zhao et al. 1996).
+            self.assertLess(void + overlap, 0.01 if method == 'SOURCE' else 0.03, msg=method)
+
+
+class test_interface_properties(unittest.TestCase):
+
+    def test_misorientation_and_property_functions(self):
+        sim = make_sim([8.0, 8.0, 8.0], [8, 8, 8])
+        def rz(t):
+            return np.array([[np.cos(t), -np.sin(t), 0.0], [np.sin(t), np.cos(t), 0.0], [0.0, 0.0, 1.0]])
+        theta = sim.get_misorientation_angle(np.array([rz(0.1)]), np.array([rz(0.1 + np.radians(80.0))]))
+        self.assertAlmostEqual(float(np.degrees(theta[0])), 10.0, places=6)    # 80 degrees about <001> is 10 with cubic symmetry
+        theta2 = sim.get_misorientation_angle(np.array([0.1]), np.array([0.1 + np.radians(80.0)]), symmetry=4)
+        self.assertAlmostEqual(float(np.degrees(theta2[0])), 10.0, places=6)
+        g = sim.get_read_shockley_energy(np.radians([5.0, 15.0, 40.0]))
+        self.assertAlmostEqual(float(g[1]), 1.0)
+        self.assertAlmostEqual(float(g[2]), 1.0)
+        self.assertLess(float(g[0]), 1.0)
+        m = sim.get_sigmoidal_mobility(np.radians([1.0, 40.0]))
+        self.assertLess(float(m[0]), 0.01)
+        self.assertGreater(float(m[1]), 0.999)
+
+    def test_neighbor_identification(self):
+        sim = make_sim([64.0, 64.0], [64, 64], use_coloring=True)
+        labels = sim.do_voronoi_labels(25, seed=5)
+        sim.set_phi(sim.do_sdf(labels))
+        sim.do_reinitialization()
+        nb = sim.get_interface_neighbors()
+        pairs = set(map(tuple, sim.get_label_adjacency(labels)))
+        correct = np.array([tuple(sorted((a, b))) in pairs for a, b in zip(nb['domain_a'], nb['domain_b'])])
+        self.assertGreater(correct.mean(), 0.99)
+        self.assertTrue(np.array_equal(labels.reshape(-1)[nb['index']], nb['domain_a']))
+
+    def test_pair_energy_function(self):
+        # An energy of 2 given as a function of the grain pair doubles the area rate
+        sim = make_sim([64.0, 64.0], [64, 64], interface_energy=lambda a, b, n: np.full(len(a), 2.0))
+        sim.set_phi(sim.do_sdf(sim.do_sphere_labels(16.0, center=(32.1, 31.7))))
+        times, areas = [], []
+        while sim.get_time() < 20.0:
+            sim.do_step_update()
+            sim.do_interaction_correction()
+            if sim.get_step() % 20 == 0:
+                sim.do_reinitialization()
+                sim.do_property_update()
+                times.append(sim.get_time())
+                areas.append(sim.get_smooth_area(sim.get_phi()[0]))
+        self.assertLess(abs(np.polyfit(times, areas, 1)[0] / (-4.0 * np.pi) - 1.0), 0.02)
+
+    def test_inclination_dependent_stiffness(self):
+        # gamma = 1 + eps cos(4 theta) gives the stiffness 1 - 15 eps cos(4 theta). A
+        # shrinking circle stays larger along the axes (low stiffness) than along
+        # the diagonals, and its area rate stays -2 pi mu gamma0.
+        energy = lambda a, b, n: 1.0 + 0.04 * np.cos(4.0 * np.arctan2(n[:, 1], n[:, 0]))
+        sim = make_sim([96.0, 96.0], [96, 96], interface_energy=energy, anisotropy_form='stiffness')
+        c0 = np.array([48.2, 47.9])
+        sim.set_phi(sim.do_sdf(sim.do_sphere_labels(30.0, center=c0)))
+        times, areas = [], []
+        while sim.get_time() < 200.0:
+            sim.do_step_update()
+            sim.do_interaction_correction()
+            if sim.get_step() % 20 == 0:
+                sim.do_reinitialization()
+                sim.do_property_update()
+                times.append(sim.get_time())
+                areas.append(sim.get_smooth_area(sim.get_phi()[0]))
+        self.assertLess(abs(np.polyfit(times, areas, 1)[0] / (-2.0 * np.pi) - 1.0), 0.02)
+        from skimage import measure
+        c = max(measure.find_contours(sim.get_phi()[0], 0.0), key=len) + 0.5 - c0
+        r = np.linalg.norm(c, axis=1)
+        th = np.degrees(np.arctan2(c[:, 1], c[:, 0])) % 90.0
+        self.assertGreater(r[(th < 5) | (th > 85)].mean() - r[np.abs(th - 45.0) < 5].mean(), 1.0)
+
+    def test_neumann_contact_angle(self):
+        # A grain boundary meeting an immobile substrate turns to 90 degrees
+        angles = {}
+        for cc in ('neumann', 'none'):
+            sim = make_sim([48.0, 32.0], [48, 32], bc_x='Mirror', bc_y='Mirror', contact_condition=cc)
+            x, y = sim.get_meshgrid()
+            labels = np.where(x < 18.0 + (y - 8.0) * 0.6, 1, 2)
+            labels[y < 8.0] = 99
+            sim.set_phi(sim.do_sdf(labels, immobile_ids=[99]))
+            while sim.get_time() < 150.0:
+                sim.do_step_update()
+                sim.do_interaction_correction()
+                if sim.get_step() % 20 == 0:
+                    sim.do_reinitialization()
+            phi1 = sim.get_phi()[0]
+            xs = []
+            for j in (8, 12):
+                row = phi1[:, j]
+                i = np.flatnonzero((row[:-1] > 0) & (row[1:] <= 0))[0]
+                xs.append(i + 0.5 + row[i] / (row[i] - row[i + 1]))
+            angles[cc] = 90.0 - np.degrees(np.arctan((xs[1] - xs[0]) / 4.0))
+        self.assertGreater(angles['neumann'], 87.0)
+        self.assertLess(angles['none'], angles['neumann'] - 3.0)
 
 
 class test_coloring(unittest.TestCase):
