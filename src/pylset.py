@@ -648,7 +648,8 @@ class setup_simulation(setup_io):
         ----------
         contact_condition : str
             'neumann' extends every mobile level set into the immobile domains,
-            constant along the normal of the immobile surface (zero flux). Interfaces
+            constant along the normal of the immobile surface, which is a
+            homogeneous Neumann condition (zero normal derivative). Interfaces
             then meet immobile surfaces at 90 degrees, which is the equilibrium
             angle when both mobile domains have the same interface energy against
             the immobile domain. 'pinned' holds the mobile level sets inside the

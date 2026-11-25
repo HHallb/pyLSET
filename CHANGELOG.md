@@ -28,7 +28,7 @@ First code skeleton.
 - `do_reinitialization()` with 'PDE' (second order with subcell resolution, du Chéné, Min and Gibou 2008), 'FSM', 'FMM' and 'Brute'.
 - `do_interaction_correction()` with 'MBO' and 'Losasso', and source term corrections 'Lagrange' (Zhao et al. 1996) and 'Source' (Li and Bernacki 2025) with per domain weights, and void and overlap reporting.
 - Interface energy and mobility as functions of the two domains and the normal, neighbor identification at junctions (`get_interface_neighbors()`), `do_property_update()`, domain orientations, misorientation angles (2D and cubic 3D), Read–Shockley energy and sigmoidal mobility, and the 'heterogeneous', 'gradient' and 'stiffness' (2D) formulations.
-- Zero flux (90 degree) contact condition where interfaces meet immobile domains (`contact_condition`).
+- Neumann contact condition (zero normal derivative, giving 90 degree contact) where interfaces meet immobile domains (`contact_condition`).
 - A mobile or immobile flag per domain.
 - Domain ID maps (with coloring resolved by connected components), domain volumes.
 - Batched processing of level set fields (`field_batch_size`) in the time step, interaction correction and void count, to limit GPU memory.

@@ -32,7 +32,7 @@ pylset_grid -> pylset_base -> pylset_pre -> pylset_io -> pylset (main)
 
 - The dimensionality (2D or 3D) is set by the length of `ndiv`.
 - Values are stored at cell centers, $x_i = (i + 1/2)\,h$. Boundaries taken from pixel or voxel label data lie on the faces between cells with different labels, so a cell next to a boundary normal to a grid axis gets the value $\pm h/2$.
-- Boundary conditions are set per axis with `bc_x`, `bc_y` and `bc_z`. 'Periodic' wraps around. 'Mirror' reflects the field evenly about the domain face, which is a zero flux condition.
+- Boundary conditions are set per axis with `bc_x`, `bc_y` and `bc_z`. 'Periodic' wraps around. 'Mirror' reflects the field evenly about the domain face, which is a homogeneous Neumann condition (zero normal derivative).
 
 ### Domains, fields and coloring
 
@@ -179,9 +179,9 @@ With 'Lagrange' and 'Source', `do_interaction_correction()` only reports voids a
 
 ## Immobile Domains and Contact
 
-Domains given with `immobile_ids` in `do_sdf()`, or flagged with `set_domain_mobile()`, keep their level sets unchanged. With `contact_condition='neumann'`, every mobile level set is extended into the immobile domains constant along the normal of the immobile surface before each time step. Interfaces then meet immobile surfaces at 90 degrees, which is the equilibrium angle when both mobile domains have the same interface energy against the immobile domain. A grain boundary inclined at 59 degrees to an immobile substrate turned to 89 degrees at the contact in a test, against 79 degrees without the condition.
+Domains given with `immobile_ids` in `do_sdf()`, or flagged with `set_domain_mobile()`, keep their level sets unchanged. With `contact_condition='neumann'`, every mobile level set is extended into the immobile domains constant along the normal of the immobile surface before each time step. This is a homogeneous Neumann condition, $\partial\phi/\partial n = 0$ at the immobile surface. Interfaces then meet immobile surfaces at 90 degrees, which is the equilibrium angle when both mobile domains have the same interface energy against the immobile domain. A grain boundary inclined at 59 degrees to an immobile substrate turned to 89 degrees at the contact in a test, against 79 degrees without the condition.
 
-With `contact_condition='pinned'`, the mobile level sets inside immobile domains are held at fixed values, a Dirichlet condition, so the lines where interfaces meet immobile surfaces do not move. This is the boundary condition of the triangular triple junction test of Fausty et al. (2018) and Murgas et al. (2021), and it gives a minimum energy state for any interface energies. The fixed values are taken from the fields when the condition first acts after `set_phi()`. To pin interfaces at chosen positions, continue the mobile domains into the immobile domains with `pinned_labels` in `do_sdf()`, for example
+With `contact_condition='pinned'`, the mobile level sets inside immobile domains are held at fixed values, which is a Dirichlet condition, so the lines where interfaces meet immobile surfaces do not move. This is the boundary condition of the triangular triple junction test of Fausty et al. (2018) and Murgas et al. (2021), and it gives a minimum energy state for any interface energies. The fixed values are taken from the fields when the condition first acts after `set_phi()`. To pin interfaces at chosen positions, continue the mobile domains into the immobile domains with `pinned_labels` in `do_sdf()`, for example
 
 ```python
 grains = ...                                    # partition of the whole grid into mobile domains

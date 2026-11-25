@@ -13,7 +13,7 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - Reinitialization by a second order reinitialization equation with subcell resolution ('PDE'), fast sweeping ('FSM'), fast marching ('FMM') or exact distances to the extracted interface ('Brute').
 - Interaction correction of voids and overlaps by projection ('MBO', 'Losasso') or by source terms ('Lagrange' with a global multiplier, 'Source' with per domain weights). With an energy function, the 'Source' weights near junctions follow from the local pair energies, which reproduces the equilibrium junction angles and the junction speed of unequal energies (see example 02).
 - Stored energy per domain as an additional driving force, so that domains grow into neighbors with higher stored energy, as in recrystallization.
-- A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a zero flux (90 degree) or a pinned (Dirichlet) contact condition where interfaces meet immobile surfaces.
+- A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a Neumann contact condition (zero normal derivative, so that interfaces meet immobile surfaces at 90 degrees) or a Dirichlet contact condition (interfaces pinned where they meet immobile surfaces).
 - CPU or GPU execution and selectable floating point precision.
 - Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for ParaView, and a pyLSET HDF5 format.
 
