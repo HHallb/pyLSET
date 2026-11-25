@@ -192,6 +192,19 @@ class test_reinitialization(unittest.TestCase):
         drift = (contour_area(sim.get_phi()[0]) - contour_area(exact)) / (2.0 * np.pi * 16.0) / 10.0
         self.assertLess(abs(drift), 3.0e-4)
 
+    def test_pde_reinit_keeps_flat_interface(self):
+        # A flat interface off the grid points must not move, also in single precision,
+        # where the second difference of a linear field is rounding noise
+        sim = make_sim([32.0, 8.0], [32, 8], bc_x='Mirror')
+        x, _ = sim.get_meshgrid()
+        for x0 in (16.123, 16.37, 15.81):
+            sim.set_phi(np.stack([x0 - x, x - x0]))
+            sim.do_reinitialization(method='PDE')
+            row = sim.get_phi()[0][:, 4]
+            i = np.flatnonzero((row[:-1] > 0) & (row[1:] <= 0))[0]
+            xz = x[i, 4] + row[i] / (row[i] - row[i + 1])
+            self.assertAlmostEqual(xz, x0, delta=1.0e-3)
+
     def test_reinit_methods(self):
         R, c = 14.2, (32.3, 31.8)
         for method in ['PDE', 'FSM', 'Brute'] + (['FMM'] if HAVE_SKFMM else []):
@@ -456,6 +469,105 @@ class test_interface_properties(unittest.TestCase):
             angles[cc] = 90.0 - np.degrees(np.arctan((xs[1] - xs[0]) / 4.0))
         self.assertGreater(angles['neumann'], 87.0)
         self.assertLess(angles['none'], angles['neumann'] - 3.0)
+
+    def test_pinned_contact(self):
+        # Boundaries pinned where they meet immobile walls: a tilted straight boundary
+        # stays and a curved one relaxes to the straight segment between its ends
+        def crossing(row, x):
+            i = np.flatnonzero((row[:-1] > 0) & (row[1:] <= 0))[0]
+            return x[i] + row[i] / (row[i] - row[i + 1])
+        for shape, tol in (('tilted', 0.35), ('bump', 0.15)):
+            sim = make_sim([48.0, 32.0], [48, 32], bc_x='Mirror', bc_y='Mirror', contact_condition='pinned')
+            x, y = sim.get_meshgrid()
+            if shape == 'tilted':
+                xl = 16.0 + (y - 4.0) * 16.0 / 24.0
+            else:
+                xl = 24.0 + 6.0 * np.sin(np.pi * np.clip(y - 4.0, 0.0, 24.0) / 24.0)
+            grains = np.where(x < xl, 1, 2)
+            labels = np.where((y < 4.0) | (y > 28.0), 99, grains)
+            sim.set_phi(sim.do_sdf(labels, immobile_ids=[99], pinned_labels=grains))
+            wall = sim.get_phi()[:2][:, (y < 4.0) | (y > 28.0)].copy()
+            while sim.get_time() < 300.0:
+                sim.do_step_update()
+                if sim.get_step() % 20 == 0:
+                    sim.do_reinitialization()
+                    sim.do_interaction_correction()
+                    sim.do_reinitialization()
+            phi = sim.get_phi()
+            for j in (6, 10, 16, 22, 26):
+                target = 16.0 + (y[0, j] - 4.0) * 16.0 / 24.0 if shape == 'tilted' else 24.0
+                self.assertAlmostEqual(crossing((phi[0] - phi[1])[:, j], x[:, 0]), target, delta=tol, msg=shape)
+            self.assertTrue(np.array_equal(phi[:2][:, (y < 4.0) | (y > 28.0)], wall))
+
+
+class test_stored_energy(unittest.TestCase):
+
+    @staticmethod
+    def advance(sim, t_end, method='MBO', record=None):
+        out = []
+        while sim.get_time() < t_end:
+            sim.do_step_update()
+            if sim.get_step() % 20 == 0:
+                if method == 'MBO':
+                    sim.do_reinitialization()
+                    sim.do_interaction_correction()
+                sim.do_reinitialization()
+                sim.do_property_update()
+                if record is not None:
+                    out.append((sim.get_time(), record(sim)))
+        return out
+
+    def test_flat_boundary_speed(self):
+        # A flat boundary moves into the domain with the higher stored energy at speed mu dE
+        for method in ('MBO', 'Source'):
+            sim = make_sim([48.0, 8.0], [48, 8], bc_x='Mirror', correction_method=method)
+            x, _ = sim.get_meshgrid()
+            sim.set_phi(sim.do_sdf(np.where(x < 16.0, 1, 2)))
+            sim.set_stored_energy({1: 0.0, 2: 0.05})
+            rec = self.advance(sim, 120.0, method, lambda s: s.get_smooth_area(s.get_phi()[0]) / 8.0)
+            t, pos = np.array(rec).T
+            self.assertAlmostEqual(np.polyfit(t, pos, 1)[0] / 0.05, 1.0, delta=0.01)
+
+    def test_circle_follows_radius_equation(self):
+        # dR/dt = mu (dE - gamma / R), circles below and above the critical radius gamma / dE
+        from scipy.integrate import solve_ivp
+        for R0, dE in ((14.0, 0.05), (14.0, 0.1)):
+            sim = make_sim([64.0, 64.0], [64, 64])
+            sim.set_phi(sim.do_sdf(sim.do_sphere_labels(R0)))
+            sim.set_stored_energy({1: 0.0, 2: dE})
+            r0 = np.sqrt(sim.get_smooth_area(sim.get_phi()[0]) / np.pi)
+            rec = self.advance(sim, 60.0, record=lambda s: np.sqrt(s.get_smooth_area(s.get_phi()[0]) / np.pi))
+            t, r = np.array(rec).T
+            exact = solve_ivp(lambda _, y: [dE - 1.0 / y[0]], [0.0, t[-1]], [r0], t_eval=t, rtol=1e-9).y[0]
+            self.assertLess(np.max(np.abs(r - exact)), 0.3)
+            self.assertEqual(np.sign(r[-1] - r0), np.sign(R0 - 1.0 / dE))
+
+    def test_coloring_gives_same_volumes(self):
+        volumes = []
+        for coloring in (False, True):
+            sim = make_sim([64.0, 64.0], [64, 64], use_coloring=coloring)
+            labels = sim.do_voronoi_labels(16, seed=2)
+            sim.set_phi(sim.do_sdf(labels))
+            rng = np.random.default_rng(0)
+            sim.set_stored_energy({int(d): float(rng.uniform(0.0, 0.1)) for d in sim.get_domain_ids()})
+            self.advance(sim, 40.0)
+            volumes.append(sim.get_domain_volumes())
+        common = set(volumes[0]) & set(volumes[1])
+        self.assertEqual(len(common), len(volumes[0]))
+        diff = max(abs(volumes[0][d] - volumes[1][d]) for d in common)
+        self.assertLess(diff, 0.01 * 64 * 64 / 16)
+
+    def test_immobile_domain_is_not_consumed(self):
+        sim = make_sim([48.0, 16.0], [48, 16], bc_x='Mirror')
+        x, _ = sim.get_meshgrid()
+        labels = np.where(x < 24.0, 1, 99)
+        sim.set_phi(sim.do_sdf(labels, immobile_ids=[99]))
+        sim.set_stored_energy({1: 0.0, 99: 1.0})
+        before = sim.get_domain_volumes()
+        self.advance(sim, 20.0)
+        after = sim.get_domain_volumes()
+        self.assertEqual(after[99], before[99])
+        self.assertLess(abs(after[1] - before[1]), 0.5 * 16)
 
 
 class test_coloring(unittest.TestCase):

@@ -70,7 +70,8 @@ All parameters can be given in a configuration dictionary or as keyword argument
 | `source_strength` | `1.0` | Scale of the 'Source' correction relative to $\sqrt{\mu\gamma/\Delta t}$ |
 | `junction_weighting` | `True` | Weights of the 'Source' correction near junctions from the local pair energies (needs an energy function) |
 | `junction_width` | `None` | Distance in grid spacings from a junction within which the junction weights act. `None` uses `band_width` |
-| `contact_condition` | `'neumann'` | Condition where interfaces meet immobile domains, 'neumann' or 'none' |
+| `stored_energy` | `None` | Stored energy per domain as a dict of domain ID and value, see `set_stored_energy()` |
+| `contact_condition` | `'neumann'` | Condition where interfaces meet immobile domains, 'neumann', 'pinned' or 'none' |
 | `use_coloring` | `False` | Group domains in shared fields |
 | `coloring_separation` | `2` | Graph distance separation for shared fields |
 | `field_batch_size` | `8` | Number of fields processed together in a time step, `None` for all at once |
@@ -107,7 +108,7 @@ for step in range(1, n_steps + 1):
         sim.do_interaction_correction()
         sim.do_reinitialization()
         sim.do_recoloring()          # with coloring
-        sim.do_property_update()     # with property functions
+        sim.do_property_update()     # with property functions or stored energy
 ```
 
 The reinitialization before the correction matters. Applied to fields that are not signed distance functions, the MBO correction gives wrong junction angles. In a T junction test with equal energies, correcting every step but reinitializing only every 20 steps left the angles near 160 degrees, while reinitializing before each correction brought them close to 120 degrees.
@@ -156,6 +157,18 @@ Without junction weights, the 'heterogeneous' form gave about 120 degrees for al
 
 With junction weights, the deviations do not decrease with resolution. They are within 2 degrees for $R \ge 0.75$ and grow close to wetting ($R \to 1/2$). For $R = 0.6$, doubling `source_strength` brought the junction speed from 5 to 2 percent above the exact value, while four times the default destabilized the junction. Within a grid spacing or two of a junction the level sets do not form a sharp corner, and the junction point lies a fraction of a grid spacing (0.1 to 0.9 grid spacings in the test) from the intersection of the boundary tangents. Angles measured on a small circle around the junction point found from the level sets are therefore biased by an amount that decreases with the radius of the circle. Example 02 measures the angle from the boundary tangents extrapolated to the junction instead.
 
+### Stored energy
+
+A difference in stored energy across an interface, for example from dislocations in deformed grains, adds a driving force. With stored energies $E$ set per domain by `set_stored_energy()` (a dict of domain ID and value), the normal velocity of the interface of domain a against domain b, positive when a grows, is
+
+$$V = \mu\left(\gamma\kappa + E_b - E_a\right),$$
+
+where $\kappa$ has the sign that makes a convex domain shrink. A domain thus grows into neighbors with a higher stored energy. Stored energy is energy per volume, in units of interface energy per length. Each mobile field gets the term $V_E|\nabla\phi|$ with the stored energy part $V_E = \mu(E_b - E_a)$, discretized with Godunov upwinding (Osher and Fedkiw 2003, Section 6.2). The automatic time step adds the rate $\max|V_E|/h$ to the curvature limit.
+
+`do_property_update()` finds the two domains at each interface point with the neighbor identification above and extends the difference $E_b - E_a$ and the field of b to the grid by the nearest interface point. The field that holds the domain at a point then moves with $\mu(E_b - E_a)$ and the field across the interface with the opposite value. Fields that are neither, near junctions, move with $\mu(E - E_k)$, where $E$ is the stored energy of the domain at the point and $E_k$ that of the field, if the field holds a single domain. Interfaces against immobile domains do not get a stored energy force. Call `set_stored_energy()` again to change values during a run.
+
+In tests against exact solutions, a flat boundary moves at the speed $\mu\Delta E$ to within 0.1 percent with both the MBO and the 'Source' correction. A circle of radius $R$ follows $\mathrm{d}R/\mathrm{d}t = \mu(\Delta E - \gamma/R)$ to within 0.25 grid spacings, growing above the critical radius $\gamma/\Delta E$ and shrinking below it.
+
 ## Interaction Corrections
 
 - **'MBO'** and **'Losasso'** are projections applied by `do_interaction_correction()`. They give the same zero contours.
@@ -167,6 +180,17 @@ With 'Lagrange' and 'Source', `do_interaction_correction()` only reports voids a
 ## Immobile Domains and Contact
 
 Domains given with `immobile_ids` in `do_sdf()`, or flagged with `set_domain_mobile()`, keep their level sets unchanged. With `contact_condition='neumann'`, every mobile level set is extended into the immobile domains constant along the normal of the immobile surface before each time step. Interfaces then meet immobile surfaces at 90 degrees, which is the equilibrium angle when both mobile domains have the same interface energy against the immobile domain. A grain boundary inclined at 59 degrees to an immobile substrate turned to 89 degrees at the contact in a test, against 79 degrees without the condition.
+
+With `contact_condition='pinned'`, the mobile level sets inside immobile domains are held at fixed values, a Dirichlet condition, so the lines where interfaces meet immobile surfaces do not move. This is the boundary condition of the triangular triple junction test of Fausty et al. (2018) and Murgas et al. (2021), and it gives a minimum energy state for any interface energies. The fixed values are taken from the fields when the condition first acts after `set_phi()`. To pin interfaces at chosen positions, continue the mobile domains into the immobile domains with `pinned_labels` in `do_sdf()`, for example
+
+```python
+grains = ...                                    # partition of the whole grid into mobile domains
+labels = np.where(wall, 99, grains)             # the wall is an immobile domain
+sim = setup_simulation(..., contact_condition='pinned')
+sim.set_phi(sim.do_sdf(labels, immobile_ids=[99], pinned_labels=grains))
+```
+
+The time step leaves the pinned values unchanged, and `do_reinitialization()` and `do_interaction_correction()` restore them. In tests, a curved boundary pinned at two walls relaxed to the straight segment between its ends within 0.06 grid spacings, and a straight boundary inclined to the walls stayed in place, where the 'neumann' condition turned it to 90 degrees.
 
 ## VTK Output
 

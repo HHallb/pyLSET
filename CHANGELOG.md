@@ -5,8 +5,14 @@
 ### Added
 
 - Junction weights of the 'Source' correction (`junction_weighting`, `junction_width`, `get_junction_weights()`). Near a junction between domains a, b and c, the pair energies are split into domain energies `e_a = (gamma_ab + gamma_ac - gamma_bc)/2` (Zhao et al. 1996) and domain a gets the weight `e_mean/e_a`. For a T junction this is the weight ratio of Li and Bernacki. In the traveling T junction test the dihedral angles and the junction speed follow the analytical solution within 2 degrees for energy ratios from 0.75 to 5, and within 6 to 9 degrees for 0.6, close to wetting.
+- Stored energy driving force (`set_stored_energy()`, `get_stored_energy()`, config key `stored_energy`). An interface between domains a and b moves with the additional normal velocity `mu (E_b - E_a)`, discretized with Godunov upwinding, and the automatic time step accounts for it. A flat boundary moves at the exact speed and a circle follows `dR/dt = mu (dE - gamma/R)` to within 0.25 grid spacings, both below and above the critical radius.
+- Pinned contact condition (`contact_condition='pinned'`), which holds the mobile level sets inside immobile domains at fixed values so that interfaces stay fixed where they meet immobile surfaces, and the `pinned_labels` argument of `do_sdf()`, which continues the mobile domains into the immobile domains to set the pinned positions.
 - Example notebook `ex02_triple_junction.ipynb` on a triple junction with anisotropic grain boundary energy.
-- Tests of the junction weights and of the traveling T junction (34 tests).
+- Tests of the junction weights, the traveling T junction, the stored energy driving force, the pinned contact condition and the reinitialization of flat interfaces (40 tests).
+
+### Fixed
+
+- The subcell interface position in the 'PDE' reinitialization is now found with the cancellation free form of the quadratic root. In single precision, rounding noise in the second difference of nearly flat level sets selected the quadratic branch, whose roots then lost their accuracy, and the first reinitialization could move a flat interface by up to half a grid spacing.
 
 ## 0.0.1 (24 November 2026)
 

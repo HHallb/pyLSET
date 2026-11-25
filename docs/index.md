@@ -1,13 +1,10 @@
 # pyLSET
 
-pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. It runs on CPUs or GPUs through PyTorch, and its structure and conventions follow the phase field crystal package [pyPFC](https://github.com/HHallb/pyPFC).
-
-!!! note "Status"
-    pyLSET is in early development (version 0.0.1). The finite difference core, signed distance construction, second order reinitialization, interaction corrections by projection and by source terms, coloring with dynamic recoloring, immobile domains with a contact condition, interface energy and mobility as functions of the grain pair and normal, and HDF5 and VTK I/O are in place. Stored energy driving forces and the finite element option are planned.
+pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. It runs on CPUs or GPUs through PyTorch.
 
 ## The level set representation
 
-Every domain, for example a grain, a particle or a region bounded by a free surface, is represented by a level set function $\phi$. It is a signed distance function that is positive inside the domain, zero on its boundary and negative outside. Grain boundaries are the zero contours of these functions.
+Every domain, for example a grain, a particle or a region bounded by a free surface, is represented by a level set function $\phi$. It is a signed distance function that is positive inside the domain, zero on its boundary and negative outside. Interfaces, such as grain boundaries, are the zero contours of these functions.
 
 Isotropic interface motion with interface mobility $\mu$ and interface energy $\gamma$ follows
 
@@ -30,3 +27,16 @@ A time step in pyLSET consists of three calls.
 - [Quick Start](quick_start.md)
 - [Examples](examples.md)
 - [API Reference](api/core.md)
+
+## References
+
+Further details on level set modeling and example applications can be found in:
+
+- [E. Jacobsson, H. Hallberg, J. Hektor and M. Ristinmaa, **Modelling diffusive phase transformations in multiphase systems using the Voronoi implicit interface method**, *Modelling and Simulation in Materials Science and Engineering*, 33(2):025006, 2025](https://doi.org/10.1088/1361-651X/ada818)
+- [E. Jacobsson, H. Hallberg, J. Hektor, S. Iyengar and M. Ristinmaa, **A level set approach to modeling diffusional phase transformations under finite strains with application to the formation of Cu6Sn5**, *Computational Materials Science*, 244:113284, 2024](https://doi.org/10.1016/j.commatsci.2024.113284)
+- [H. Hallberg and Vasily V. Bulatov, **Modeling of grain growth under fully anisotropic grain boundary energy**, *Modelling and Simulation in Materials Science and Engineering*, 27(4):045002, 2019](https://doi.org/10.1088/1361-651X/ab0c6c)
+- [H. Hallberg, F. Adamski, S. Baïz and O. Castelnau, **Microstructure and property modifications of cold rolled IF steel by local laser annealing**, *Metallurgical and Materials Transactions A*, 48(10):4786-4802, 2017.](https://doi.org/10.1007/s11661-017-4210-y)
+- [H. Hallberg and P.A.T. Olsson, **Investigation of microstructure evolution during self-annealing in thin Cu films by combining mesoscale level set and ab-initio modeling**, *Journal of the Mechanics and Physics of Solids*, 90:160-178, 2016](https://doi.org/10.1016/j.jmps.2016.02.026)
+- [H. Hallberg and Y. Zhu, **Stability of grain boundary texture during isothermal grain growth in UO2 considering anisotropic grain boundary properties**, *Journal of Nuclear Materials*, 465:664-673, 2015](https://doi.org/10.1016/j.jnucmat.2015.06.052)
+- [ H. Hallberg, **Influence of anisotropic grain boundary properties on the evolution of grain boundary character distribution during grain growth - A 2D level set study**, *Modelling and Simulation in Materials Science and Engineering*, 22(8):085005, 2014](https://doi.org/10.1088/0965-0393/22/8/085005)
+- [H. Hallberg, **A modified level set approach to 2D modeling of dynamic recrystallization**, *Modelling and Simulation in Materials Science and Engineering*, 21(8):085012, 2013](https://doi.org/10.1088/0965-0393/21/8/085012)

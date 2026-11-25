@@ -382,7 +382,8 @@ class setup_pre(setup_base):
 # =====================================================================================
 
     def do_sdf(self, labels: np.ndarray, method: Optional[str] = None, band_width: Optional[float] = None,
-               immobile_ids: Optional[Sequence[int]] = None, use_coloring: Optional[bool] = None) -> np.ndarray:
+               immobile_ids: Optional[Sequence[int]] = None, use_coloring: Optional[bool] = None,
+               pinned_labels: Optional[np.ndarray] = None) -> np.ndarray:
         """
         Generate signed distance fields from a pixel (2D) or voxel (3D) label array.
 
@@ -415,6 +416,13 @@ class setup_pre(setup_base):
         use_coloring : bool, optional
             Group domains that are not neighbors in shared fields
             (`do_coloring()`). Defaults to the configuration value `use_coloring`.
+        pinned_labels : ndarray of int, shape ndiv, optional
+            Continuation of the mobile domains into the immobile domains, for the
+            'pinned' contact condition. Inside immobile domains, the mobile level
+            sets are computed from these labels instead of `labels`, so that
+            interfaces between mobile domains continue into the immobile domains
+            and stay fixed where they meet them. Values outside immobile domains
+            are not used.
 
         Returns
         -------
@@ -438,10 +446,18 @@ class setup_pre(setup_base):
 
         self._register_domains(labels, immobile_ids, use_coloring)
         n_fields = int(self._domain_field.max()) + 1
+        labels_mobile = labels
+        if pinned_labels is not None:
+            pinned_labels = np.asarray(pinned_labels)
+            if tuple(pinned_labels.shape) != tuple(self._ndiv):
+                raise ValueError(f"pinned_labels must have shape {tuple(self._ndiv)}, got {pinned_labels.shape}")
+            in_immobile = np.isin(labels, self._domain_ids[~self._domain_mobile])
+            labels_mobile = np.where(in_immobile, pinned_labels, labels)
         phi = np.empty((n_fields, *self._ndiv), dtype=self._dtype_cpu)
         for k in range(n_fields):
             ids_k = self._domain_ids[self._domain_field == k]
-            mask  = np.isin(labels, ids_k)
+            mobile_k = bool(self._domain_mobile[self._domain_field == k].any())
+            mask  = np.isin(labels_mobile if mobile_k else labels, ids_k)
             if method == 'EDT':
                 phi[k] = self._get_sdf_edt(mask, band)
             else:

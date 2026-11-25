@@ -59,6 +59,7 @@ class setup_simulation(setup_io):
         'source_strength':       1.0,
         'junction_weighting':    True,
         'junction_width':        None,
+        'stored_energy':         None,
         'device_type':           'gpu',
         'device_number':         0,
         'dtype_cpu':             np.double,
@@ -139,9 +140,12 @@ class setup_simulation(setup_io):
         self._junction_weighting  = bool(cfg['junction_weighting'])
         self._junction_width      = None if cfg['junction_width'] is None else float(cfg['junction_width'])
         self._junction_weights    = None # Sparse per field source weights near junctions
+        self._stored_energy       = None # Stored energy per domain
+        self._stored_maps         = None # Grid maps for the stored energy driving force
         self.set_anisotropy_form(cfg['anisotropy_form'])
         self.set_interface_mobility(cfg['interface_mobility'])
         self.set_interface_energy(cfg['interface_energy'])
+        self.set_stored_energy(cfg['stored_energy'])
 
         # State variables
         # ===============
@@ -288,6 +292,119 @@ class setup_simulation(setup_io):
         """
         g = self._interface_energy
         return self.to_host(g) if isinstance(g, torch.Tensor) else g
+
+# =====================================================================================
+
+    def set_stored_energy(self, stored_energy: Optional[Dict[int, float]]) -> None:
+        """
+        Set the stored energy of every domain, which adds a driving force at interfaces.
+
+        A domain grows into a neighbor with a higher stored energy. The normal
+        velocity of the interface of domain a against domain b, positive when a
+        grows, becomes `mu (gamma kappa + E_b - E_a)`, where kappa is the
+        curvature with the sign that makes a convex domain shrink. Stored energy
+        is energy per volume, in units of interface energy per length. The
+        driving force is evaluated by `do_property_update()`, which identifies
+        the domains on either side of each interface. The time step is limited
+        by `|mu (E_b - E_a)| dt <= cfl h` in addition to the curvature limit.
+
+        Parameters
+        ----------
+        stored_energy : dict or None
+            Maps domain ID to stored energy. Domains that are missing get zero.
+            None removes the driving force. Call again to change values during a
+            run, for example to model recovery. Immobile domains do not move,
+            whatever their stored energy.
+        """
+        if stored_energy is None:
+            self._stored_energy = None
+        else:
+            self._stored_energy = {int(d): float(e) for d, e in dict(stored_energy).items()}
+        self._invalidate_stored_maps()
+
+# =====================================================================================
+
+    def get_stored_energy(self) -> Optional[Dict[int, float]]:
+        """
+        Get the stored energy of every domain.
+
+        Returns
+        -------
+        stored_energy : dict or None
+            Maps domain ID to stored energy, or None if no stored energy is set.
+        """
+        return None if self._stored_energy is None else dict(self._stored_energy)
+
+# =====================================================================================
+
+    def _invalidate_stored_maps(self) -> None:
+        """
+        Mark the stored energy maps for rebuilding at the next property update.
+        """
+        self._stored_maps = None
+        if getattr(self, '_stored_energy', None) is not None:
+            self._properties_valid = False
+
+# =====================================================================================
+
+    def _get_stored_energy_maps(self, nb: Dict[str, np.ndarray]) -> Dict[str, Any]:
+        """
+        Grid maps for the stored energy driving force.
+
+        At interface points the energy difference `D = E_b - E_a` between the
+        domain across the interface (b) and the domain at the point (a) is
+        evaluated, together with the field of b. Both are extended to the grid
+        by nearest interface point. The field that owns a point then moves with
+        `mu D`, the field across the interface with `-mu D`, and any other
+        field with `mu (E_map - E_k)`, where E_map is the stored energy of the
+        domain at the point and E_k that of the field (if it holds one domain).
+        """
+        ids = self._domain_ids
+        n_lut = int(ids.max()) + 2                       # last entry serves index -1
+        lut = np.zeros(n_lut)
+        for d, e in self._stored_energy.items():
+            if 0 <= d < n_lut - 1:
+                lut[d] = e
+        field_of = np.full(n_lut, -1, dtype=np.int64)
+        field_of[ids] = self._domain_field
+        dm = self.get_domain_map()
+        idx, a, b = nb['index'], nb['domain_a'], nb['domain_b']
+        inds = self._get_nearest_index(idx)
+        mobile_b = self._field_mobile[np.clip(field_of[b], 0, None)] & (field_of[b] >= 0)
+        d_pts = np.where(mobile_b, lut[b] - lut[a], 0.0)
+        d_grid = d_pts[inds]
+        f_nb = field_of[b][inds]
+        e_map = np.where(dm >= 0, lut[dm], lut[a][inds])
+        f_own = field_of[dm]
+        immobile = (f_own >= 0) & ~self._field_mobile[np.clip(f_own, 0, None)]
+        e_field = np.full(self._field_mobile.size, np.nan)
+        for k in range(e_field.size):
+            members = ids[self._domain_field == k]
+            if members.size == 1:
+                e_field[k] = lut[members[0]]
+        mg = self._interface_mobility
+        mob_max = float(torch.max(mg)) if isinstance(mg, torch.Tensor) else float(mg)
+        vmax = mob_max * float(np.max(np.abs(d_pts))) if idx.size else 0.0
+        return {'D': self.to_device(d_grid), 'e_map': self.to_device(e_map),
+                'f_own': torch.as_tensor(f_own, device=self._device),
+                'f_nb': torch.as_tensor(f_nb, device=self._device),
+                'immobile': torch.as_tensor(immobile, device=self._device),
+                'e_field': e_field, 'vmax': vmax}
+
+# =====================================================================================
+
+    def _get_stored_energy_velocity(self, k: int) -> torch.Tensor:
+        """
+        Normal velocity of field k from stored energy differences, positive where it grows.
+        """
+        m = self._stored_maps
+        if np.isfinite(m['e_field'][k]):
+            other = m['e_map'] - float(m['e_field'][k])
+        else:
+            other = torch.zeros_like(m['D'])
+        v = torch.where(m['f_own'] == int(k), m['D'], torch.where(m['f_nb'] == int(k), -m['D'], other))
+        v = v.masked_fill(m['immobile'], 0.0)
+        return v * self._interface_mobility
 
 # =====================================================================================
 
@@ -534,12 +651,19 @@ class setup_simulation(setup_io):
             constant along the normal of the immobile surface (zero flux). Interfaces
             then meet immobile surfaces at 90 degrees, which is the equilibrium
             angle when both mobile domains have the same interface energy against
-            the immobile domain. 'none' applies no condition.
+            the immobile domain. 'pinned' holds the mobile level sets inside the
+            immobile domains at fixed values (a Dirichlet condition), so the lines
+            where interfaces meet immobile surfaces stay in place. The fixed values
+            are those of the fields inside the immobile domains when the condition
+            first acts after `set_phi()`. To pin interfaces at chosen positions,
+            continue the mobile domains into the immobile domains with the
+            `pinned_labels` argument of `do_sdf()`. 'none' applies no condition.
         """
         cc = str(contact_condition).lower()
-        if cc not in ('neumann', 'none'):
-            raise ValueError("contact_condition must be 'neumann' or 'none'")
+        if cc not in ('neumann', 'pinned', 'none'):
+            raise ValueError("contact_condition must be 'neumann', 'pinned' or 'none'")
         self._contact_condition = cc
+        self._pinned_values = None
 
 # =====================================================================================
 
@@ -562,13 +686,57 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def _apply_contact_condition(self, u: torch.Tensor) -> None:
+    def _get_pinned_values(self):
         """
-        Extend mobile level sets into immobile regions, constant along the normal
-        of the immobile surface (in place). The extension equation
-        `q_tau + n . grad q = 0`, with `n` pointing into the immobile region, is
-        solved by upwind differences in a layer a few grid spacings deep.
+        Flat indices of immobile grid points and the values of all fields there,
+        captured from the current fields on first use.
         """
+        if self._pinned_values is None:
+            mask, _ = self._get_contact_cache()
+            if mask is None:
+                return None
+            idx = torch.nonzero(mask.reshape(-1)).reshape(-1)
+            vals = self._phi_d.reshape(self._phi_d.shape[0], -1)[:, idx].clone()
+            self._pinned_values = (idx, vals)
+        return self._pinned_values
+
+# =====================================================================================
+
+    def _apply_pinning(self, u: Optional[torch.Tensor] = None, batch: Optional[np.ndarray] = None) -> None:
+        """
+        Reset mobile level sets inside immobile regions to their pinned values (in
+        place), for the fields in `batch` of the tensor `u` or for all mobile fields.
+        """
+        if self._contact_condition != 'pinned':
+            return
+        pv = self._get_pinned_values()
+        if pv is None:
+            return
+        idx, vals = pv
+        if u is None:
+            batch = np.flatnonzero(self._field_mobile)
+            for k in batch:
+                self._phi_d[int(k)].view(-1)[idx] = vals[int(k)]
+            return
+        flat = u.view(u.shape[0], -1)
+        for j, k in enumerate(batch):
+            flat[j, idx] = vals[int(k)]
+
+# =====================================================================================
+
+    def _apply_contact_condition(self, u: torch.Tensor, batch: Optional[np.ndarray] = None) -> None:
+        """
+        Apply the contact condition to mobile level sets in immobile regions (in place).
+
+        With 'neumann', the fields are extended constant along the normal of the
+        immobile surface. The extension equation `q_tau + n . grad q = 0`, with
+        `n` pointing into the immobile region, is solved by upwind differences in
+        a layer a few grid spacings deep. With 'pinned', the fields are reset to
+        their pinned values.
+        """
+        if self._contact_condition == 'pinned':
+            self._apply_pinning(u, batch)
+            return
         if self._contact_condition != 'neumann':
             return
         mask, normal_in = self._get_contact_cache()
@@ -613,7 +781,9 @@ class setup_simulation(setup_io):
             raise ValueError(f"phi has {n_fields} fields but the registered domains use {int(self._domain_field.max()) + 1}")
         self._phi_d = self.to_device(phi)
         self._junction_weights = None
+        self._invalidate_stored_maps()
         self._contact_cache = None
+        self._pinned_values = None
         self._update_field_mobile()
 
 # =====================================================================================
@@ -670,6 +840,7 @@ class setup_simulation(setup_io):
             raise ValueError(f"Unknown domain ID {domain_id}")
         self._domain_mobile[i[0]] = bool(mobile)
         self._contact_cache = None
+        self._pinned_values = None
         self._update_field_mobile()
 
 # =====================================================================================
@@ -705,11 +876,13 @@ class setup_simulation(setup_io):
 
     def get_stable_dtime(self) -> float:
         """
-        Get the automatic time step for explicit integration of curvature flow.
+        Get the automatic time step for explicit integration.
 
         The forward Euler stability limit of the central difference Laplacian,
         `dt (sum_k 2 mu gamma / h_k^2) <= 1` (Osher and Fedkiw 2003, eq. 4.7), is
-        multiplied by the safety factor `cfl`.
+        multiplied by the safety factor `cfl`. With stored energy, the rate
+        `max |mu (E_b - E_a)| / h` of the upwind normal motion (eq. 6.2 of the
+        same book) is added.
 
         Returns
         -------
@@ -719,6 +892,8 @@ class setup_simulation(setup_io):
         mg = self._get_reduced_mobility()
         mg_max = float(torch.max(mg)) if isinstance(mg, torch.Tensor) else float(mg)
         rate = sum(2.0 * mg_max / h ** 2 for h in self._ddiv)
+        if self._stored_maps is not None:
+            rate += self._stored_maps['vmax'] / float(np.min(self._ddiv))
         return self._cfl / rate
 
 # =====================================================================================
@@ -1069,24 +1244,30 @@ class setup_simulation(setup_io):
         Every grid point takes the value of the nearest interface point, after
         which `property_smoothing` passes of neighbor averaging are applied.
         """
-        mask = np.zeros(int(np.prod(self._ndiv)), dtype=bool)
-        mask[index] = True
-        vals = np.zeros(mask.size)
-        vals[index] = values
-        mask = mask.reshape(tuple(self._ndiv))
-        vals = vals.reshape(tuple(self._ndiv))
-        pads = self._get_pad_width(self._get_band_distance() or 6.0 * float(np.max(self._ddiv)))
-        if any(p[0] for p in pads):
-            mask = np.pad(mask, pads, mode='wrap')
-            vals = np.pad(vals, pads, mode='wrap')
-        _, inds = ndi.distance_transform_edt(~mask, return_indices=True)
-        field = self.to_device(self._crop(vals[tuple(inds)], pads))
+        field = self.to_device(np.asarray(values, dtype=float)[self._get_nearest_index(index)])
         for _ in range(self._property_smoothing):
             avg = torch.zeros_like(field)
             for a in range(self._ndim):
                 avg.add_(self.get_shifted(field, a, 1) + self.get_shifted(field, a, -1))
             field = 0.5 * field + 0.5 * avg / (2 * self._ndim)
         return field
+
+# =====================================================================================
+
+    def _get_nearest_index(self, index: np.ndarray) -> np.ndarray:
+        """
+        For every grid point, the position in `index` (flat grid indices) of the nearest listed point.
+
+        Periodic axes are honored. The result has the shape of the grid.
+        """
+        pos = np.full(int(np.prod(self._ndiv)), -1, dtype=np.int64)
+        pos[index] = np.arange(len(index))
+        pos = pos.reshape(tuple(self._ndiv))
+        pads = self._get_pad_width(self._get_band_distance() or 6.0 * float(np.max(self._ddiv)))
+        if any(p[0] for p in pads):
+            pos = np.pad(pos, pads, mode='wrap')
+        _, inds = ndi.distance_transform_edt(pos < 0, return_indices=True)
+        return self._crop(pos[tuple(inds)], pads)
 
 # =====================================================================================
 
@@ -1097,14 +1278,15 @@ class setup_simulation(setup_io):
         The domains on either side of the interfaces are identified by
         `get_interface_neighbors()`. The energy and mobility functions given to
         `set_interface_energy()` and `set_interface_mobility()` are evaluated at
-        the interface points and extended to the whole grid. With the
+        the interface points and extended to the whole grid, and so are the
+        stored energy differences given by `set_stored_energy()`. With the
         'stiffness' form, the interface stiffness is evaluated as well, by finite
         differences of the energy with respect to the inclination angle. Call it
         at regular intervals, for example together with `do_reinitialization()`.
         It is called automatically by `do_step_update()` when the fields are
         missing.
         """
-        if self._energy_fn is None and self._mobility_fn is None:
+        if self._energy_fn is None and self._mobility_fn is None and self._stored_energy is None:
             self._properties_valid = True
             return
         if self._verbose:
@@ -1112,6 +1294,7 @@ class setup_simulation(setup_io):
         nb = self.get_interface_neighbors()
         a, b, n, idx = nb['domain_a'], nb['domain_b'], nb['normal'], nb['index']
         if idx.size == 0:
+            self._stored_maps = None
             self._properties_valid = True
             return
         if self._mobility_fn is not None:
@@ -1133,6 +1316,8 @@ class setup_simulation(setup_io):
                     print(f"Warning: negative or small interface stiffness at {int(low.sum())} points was raised to 0.05 gamma (the anisotropy makes the problem ill posed there)")
                     stiffness = np.maximum(stiffness, 0.05 * gamma)
                 self._stiffness_d = self._extend_to_grid(idx, stiffness)
+        if self._stored_energy is not None:
+            self._stored_maps = self._get_stored_energy_maps(nb)
         self._properties_valid = True
         if self._verbose:
             print(f'Property update at {idx.size} interface points: {time.time() - tstart:.3f} s')
@@ -1143,8 +1328,8 @@ class setup_simulation(setup_io):
         """
         Advance all mobile level set fields by one time step.
 
-        Only curvature driven motion with local mobility and energy (the
-        heterogeneous formulation) is included in this version. Immobile fields
+        The interfaces move by curvature, with local mobility and energy, and by
+        stored energy differences if these are set with `set_stored_energy()`. Immobile fields
         are not changed. The interaction correction and the reinitialization are
         separate calls, `do_interaction_correction()` and `do_reinitialization()`.
         The fields are processed in batches of `field_batch_size` fields to
@@ -1157,12 +1342,14 @@ class setup_simulation(setup_io):
         """
         if self._phi_d is None:
             raise RuntimeError("No level set fields set, call set_phi() first")
+        if (self._energy_fn is not None or self._mobility_fn is not None or self._stored_energy is not None) \
+                and not self._properties_valid:
+            self.do_property_update()
         dt = self.get_dtime()
         if self._dtime is not None and self._dtime > self.get_stable_dtime() / self._cfl:
             print(f"Warning: dtime={self._dtime:.3e} exceeds the explicit stability limit {self.get_stable_dtime()/self._cfl:.3e}")
-
-        if (self._energy_fn is not None or self._mobility_fn is not None) and not self._properties_valid:
-            self.do_property_update()
+        stored = self._stored_maps is not None
+        pin_mask = self._get_contact_cache()[0] if self._contact_condition == 'pinned' else None
 
         # Constraint residual S = sum_j H(phi_j) - 1 for the 'Source' and 'Lagrange' corrections
         method = self._correction_method
@@ -1179,6 +1366,12 @@ class setup_simulation(setup_io):
         def rhs_fn(v, batch, first_stage):
             nonlocal q1, q2
             r = self._get_rhs(v)
+            if pin_mask is not None:
+                r.masked_fill_(pin_mask, 0.0)
+            if stored:
+                for j, k in enumerate(batch):
+                    vel = self._get_stored_energy_velocity(k)
+                    r[j].add_(vel * self.get_grad_norm_godunov(v[j], -vel))
             if method == 'LAGRANGE':
                 if first_stage:
                     delta = self._get_delta_smoothed(v, width)
@@ -1202,7 +1395,7 @@ class setup_simulation(setup_io):
             else:
                 index = torch.as_tensor(batch, device=self._device)
                 u = self._phi_d[index]                              # copy, written back below
-            self._apply_contact_condition(u)
+            self._apply_contact_condition(u, batch)
             if self._update_scheme == 'euler':
                 u_new = u + dt * rhs_fn(u, batch, True)
             elif self._update_scheme == 'rk2':
@@ -1280,6 +1473,7 @@ class setup_simulation(setup_io):
                 raise ValueError("reinitialization method must be 'PDE', 'FSM', 'FMM' or 'Brute'")
             if band is not None:
                 self._phi_d[k].clamp_(-band, band)
+        self._apply_pinning()
         if self._verbose:
             print(f'Time for reinitialization ({method}): {time.time() - tstart:.3f} s')
 
@@ -1300,21 +1494,29 @@ class setup_simulation(setup_io):
 
         The quadratic `p(t) = f0 + (f1 - f0) t + (c/2) t (t - 1)`, with `c` a limited
         second difference, is solved for its root in [0, 1] (du Chéné, Min and
-        Gibou 2008). Linear interpolation is used where the quadratic term is
-        negligible or has no root in the interval.
+        Gibou 2008). The roots are computed as `f0/q` and `q/a` with
+        `q = -(b + sign(b) sqrt(b^2 - 4 a f0))/2`, which avoids cancellation when
+        the quadratic term is small (as it is, up to rounding, for nearly flat
+        interfaces in single precision) and tends to linear interpolation as
+        `c` goes to zero. Linear interpolation is used where the quadratic has
+        no root in the interval.
         """
         lin = f0 / (f0 - f1)
         a = 0.5 * c
         b = f1 - f0 - 0.5 * c
         disc = b * b - 4.0 * a * f0
         sq = torch.sqrt(torch.clamp(disc, min=0.0))
-        safe_a = torch.where(torch.abs(a) > 1.0e-10 * (torch.abs(f0) + torch.abs(f1)), a, torch.ones_like(a))
-        r1 = (-b + sq) / (2.0 * safe_a)
-        r2 = (-b - sq) / (2.0 * safe_a)
-        ok1 = (r1 >= 0.0) & (r1 <= 1.0)
-        ok2 = (r2 >= 0.0) & (r2 <= 1.0)
-        quad = torch.where(ok1, r1, r2)
-        use_quad = (torch.abs(a) > 1.0e-10 * (torch.abs(f0) + torch.abs(f1))) & (disc >= 0.0) & (ok1 | ok2)
+        q = -0.5 * (b + torch.where(b >= 0.0, sq, -sq))
+        q_ok = q != 0.0
+        safe_q = torch.where(q_ok, q, torch.ones_like(q))
+        a_ok = a != 0.0
+        safe_a = torch.where(a_ok, a, torch.ones_like(a))
+        r_near = f0 / safe_q
+        r_far = q / safe_a
+        ok_near = q_ok & (r_near >= 0.0) & (r_near <= 1.0)
+        ok_far = q_ok & a_ok & (r_far >= 0.0) & (r_far <= 1.0)
+        quad = torch.where(ok_near, r_near, r_far)
+        use_quad = (disc >= 0.0) & (ok_near | ok_far)
         return torch.where(use_quad, quad, lin)
 
 # =====================================================================================
@@ -1458,6 +1660,7 @@ class setup_simulation(setup_io):
                     self._phi_d[k].sub_(other).mul_(0.5)
                 else:
                     self._phi_d[k].sub_(0.5 * (v1 + v2))
+            self._apply_pinning()
         if report:
             result['void_after'], result['overlap_after'] = self.get_void_overlap()
         return result
@@ -1635,7 +1838,9 @@ class setup_simulation(setup_io):
             fill = torch.full((1, *self._phi_d.shape[1:]), -band, dtype=self._dtype_gpu, device=self._device)
             self._phi_d = torch.cat([self._phi_d, fill], dim=0).contiguous()
             self._field_mobile = np.append(self._field_mobile, True)
+        self._pinned_values = None
         self._junction_weights = None
+        self._invalidate_stored_maps()
         old_vals = self._phi_d[old_field]
         closer_d = torch.as_tensor(closer, device=self._device)
         region_d = torch.as_tensor(region, device=self._device)
