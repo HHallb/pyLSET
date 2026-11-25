@@ -5,3 +5,4 @@ The folder `examples` holds Jupyter notebooks of increasing complexity.
 | Notebook | Content |
 |---|---|
 | `ex01_basic_2d.ipynb` | Basic setup and execution in 2D. A shrinking circle compared with the exact area rate, and grain growth in a Voronoi polycrystal with coloring. |
+| `ex02_triple_junction.ipynb` | A traveling T junction with anisotropic grain boundary energy (Hallberg and Bulatov 2019, Fig. 4 and 5). Formulations of heterogeneous energies are compared with the analytical traveling wave, and the dihedral angle is shown as a function of the energy ratio. |

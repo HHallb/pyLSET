@@ -357,6 +357,58 @@ class test_interface_properties(unittest.TestCase):
                 areas.append(sim.get_smooth_area(sim.get_phi()[0]))
         self.assertLess(abs(np.polyfit(times, areas, 1)[0] / (-4.0 * np.pi) - 1.0), 0.02)
 
+    @staticmethod
+    def t_junction(L, R, **kwargs):
+        # Grain 1 on top, grains 2 and 3 below, energy 1/R of the boundary 2|3 and 1 of the others
+        H = int(1.25 * L)
+        energy = lambda a, b, n: np.where(np.minimum(a, b) == 2, 1.0 / R, 1.0)
+        sim = make_sim([float(L), float(H)], [L, H], bc_x='Mirror', bc_y='Mirror', interface_energy=energy,
+                       correction_method='SOURCE', **kwargs)
+        x, y = sim.get_meshgrid()
+        sim.set_phi(sim.do_sdf(np.where(y > 0.75 * H, 1, np.where(x < L / 2, 2, 3))))
+        return sim
+
+    def test_junction_weights(self):
+        # Domain energies e1 = 1 - 1/(2R) and e2 = e3 = 1/(2R) give the weight ratio w1/w2 = 1/(2R - 1)
+        R = 2.0
+        sim = self.t_junction(32, R)
+        sim.do_property_update()
+        jw = sim.get_junction_weights()
+        x, y = sim.get_meshgrid()
+        d = np.hypot(x.reshape(-1)[jw['index']] - 16.0, y.reshape(-1)[jw['index']] - 30.0)
+        i = np.argmin(d)
+        w = dict(zip(jw['domain'][i], jw['weight'][i]))
+        self.assertAlmostEqual(w[2], w[3], places=9)
+        self.assertLess(abs(w[1] / w[2] - 1.0 / (2.0 * R - 1.0)), 0.05)
+        # Equal energies give unit weights
+        sim = self.t_junction(32, 1.0)
+        sim.do_property_update()
+        self.assertTrue(np.allclose(sim.get_junction_weights()['weight'], 1.0))
+
+    def test_traveling_t_junction(self):
+        # The T junction travels with v = mu gamma (pi - chi)/L, chi = 2 arccos(1/(2R)) (Garcke et al. 1999).
+        # Without the junction weights the energy of the boundary 2|3 is hardly felt (v about 0.55 of exact).
+        L, R = 32, 0.6
+        v_exact = (np.pi - 2.0 * np.arccos(1.0 / (2.0 * R))) / L
+        ratios = []
+        for weighting in (True, False):
+            sim = self.t_junction(L, R, junction_weighting=weighting)
+            times, yj = [], []
+            while sim.get_time() < 180.0:
+                sim.do_step_update()
+                if sim.get_step() % 20 == 0:
+                    sim.do_reinitialization()
+                    sim.do_property_update()
+                    if sim.get_time() > 90.0:
+                        phi = sim.get_phi()
+                        col = (phi[0] - np.maximum(phi[1], phi[2]))[L // 2]
+                        i = np.flatnonzero((col[:-1] <= 0) & (col[1:] > 0))[-1]
+                        times.append(sim.get_time())
+                        yj.append(i + 0.5 - col[i] / (col[i + 1] - col[i]))
+            ratios.append(-np.polyfit(times, yj, 1)[0] / v_exact)
+        self.assertLess(abs(ratios[0] - 1.0), 0.15)
+        self.assertLess(ratios[1], 0.7)
+
     def test_inclination_dependent_stiffness(self):
         # gamma = 1 + eps cos(4 theta) gives the stiffness 1 - 15 eps cos(4 theta). A
         # shrinking circle stays larger along the axes (low stiffness) than along

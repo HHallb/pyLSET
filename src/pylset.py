@@ -300,11 +300,14 @@ class setup_simulation(setup_io):
         anisotropy_form : str
             'heterogeneous' multiplies the curvature term by the local product of
             mobility and energy. 'gradient' adds the term `-mu grad(gamma).grad(phi)`
-            (Fausty et al. 2018), which acts where the energy varies, that is near
-            junctions. 'stiffness' (2D only) replaces the energy by the interface
-            stiffness `gamma + d2gamma/dtheta2`, where theta is the inclination
-            angle, which accounts for the torque from inclination dependent
-            energies (Herring 1951).
+            (the 'HetGrad' form of Fausty et al. 2018), which acts where the
+            energy varies, that is near junctions. Neither reproduces the
+            junction angles of unequal energies on its own, use the 'Source'
+            correction with junction weights for that (see
+            `get_junction_weights()`). 'stiffness' (2D only) replaces the energy
+            by the interface stiffness `gamma + d2gamma/dtheta2`, where theta is
+            the inclination angle, which accounts for the torque from
+            inclination dependent energies (Herring 1951).
         """
         af = str(anisotropy_form).lower()
         if af not in ('heterogeneous', 'gradient', 'stiffness'):
@@ -775,6 +778,9 @@ class setup_simulation(setup_io):
         For a T junction with energy ratio R between the two branches, Li and
         Bernacki found the weight ratio `1/(2R - 1)` to reproduce the
         equilibrium angles. Domains without a given weight keep the weight 1.
+        With an interface energy function, the weights near junctions are by
+        default computed from the local pair energies (`junction_weighting`,
+        see `get_junction_weights()`). Weights set here multiply those.
 
         Parameters
         ----------

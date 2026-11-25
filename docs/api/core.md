@@ -68,6 +68,8 @@ All parameters can be given in a configuration dictionary or as keyword argument
 | `band_width` | `6.0` | Band half width in grid spacings. Values outside are clamped |
 | `correction_method` | `'MBO'` | Interaction correction, 'MBO', 'Losasso', 'Lagrange' or 'Source' |
 | `source_strength` | `1.0` | Scale of the 'Source' correction relative to $\sqrt{\mu\gamma/\Delta t}$ |
+| `junction_weighting` | `True` | Weights of the 'Source' correction near junctions from the local pair energies (needs an energy function) |
+| `junction_width` | `None` | Distance in grid spacings from a junction within which the junction weights act. `None` uses `band_width` |
 | `contact_condition` | `'neumann'` | Condition where interfaces meet immobile domains, 'neumann' or 'none' |
 | `use_coloring` | `False` | Group domains in shared fields |
 | `coloring_separation` | `2` | Graph distance separation for shared fields |
@@ -110,6 +112,18 @@ for step in range(1, n_steps + 1):
 
 The reinitialization before the correction matters. Applied to fields that are not signed distance functions, the MBO correction gives wrong junction angles. In a T junction test with equal energies, correcting every step but reinitializing only every 20 steps left the angles near 160 degrees, while reinitializing before each correction brought them close to 120 degrees.
 
+With the 'Source' correction, which acts within each time step, the separate correction and the first reinitialization are not needed.
+
+```python
+sim = pylset.setup_simulation(..., correction_method='Source', interface_energy=energy_function)
+for step in range(1, n_steps + 1):
+    sim.do_step_update()
+    if step % 20 == 0:
+        sim.do_reinitialization()
+        sim.do_recoloring()          # with coloring
+        sim.do_property_update()     # also updates the junction weights
+```
+
 ## Interface Properties
 
 Interface energy and mobility can be constants, fields of local values, or functions `f(domain_a, domain_b, normal)` of the two domains on either side of an interface and the unit normal pointing from `domain_a` into `domain_b`. A function must be symmetric, `f(a, b, n) = f(b, a, -n)`. Domain orientations are set with `set_domain_orientations()` (angles in 2D, rotation matrices in 3D), and `get_misorientation_angle()`, `get_read_shockley_energy()` and `get_sigmoidal_mobility()` help build such functions.
@@ -119,16 +133,34 @@ Interface energy and mobility can be constants, fields of local values, or funct
 The parameter `anisotropy_form` selects how a varying energy enters the evolution.
 
 - **'heterogeneous'** multiplies the curvature term by the local $\mu\gamma$. It is the simplest form, but it does not reproduce Young's law at junctions with unequal energies (Murgas et al. 2021).
-- **'gradient'** adds $-\mu\nabla\gamma\cdot\nabla\phi$ (Fausty et al. 2018), which acts where the energy varies, that is near junctions.
+- **'gradient'** adds $-\mu\nabla\gamma\cdot\nabla\phi$, the 'HetGrad' form of Fausty et al. (2018), which acts where the energy varies, that is near junctions. The sign is opposite to that of the variation of $\int\gamma\,\mathrm{d}s$ with a spatially varying $\gamma$, $\nabla\cdot(\gamma\nabla\phi/|\nabla\phi|)|\nabla\phi| = \gamma|\nabla\phi|\nabla\cdot(\nabla\phi/|\nabla\phi|) + \nabla\gamma\cdot\nabla\phi$. Murgas et al. (2021) found that it can move boundaries in the wrong direction. With the energy field of pyLSET, which is extended from the nearest interface point, the energetic sign gave worse junction angles than the 'HetGrad' sign.
 - **'stiffness'** (2D) replaces $\gamma$ by the interface stiffness $\gamma + \gamma''$, where the derivative is taken with respect to the inclination angle. This gives the weighted curvature flow of inclination dependent energies, including the torque contribution. Points where the stiffness is negative, where the problem is ill posed, are reported and raised to $0.05\gamma$.
 
-In a T junction with the energy of one boundary 1.5 times that of the two others, the Young angle is 82.8 degrees. At a resolution of about 50 grid points per boundary and a measurement radius of 4 to 10 grid spacings, the 'heterogeneous' form gave about 118 degrees, the 'gradient' form 120 degrees with the MBO correction and 107 degrees with the 'Source' correction, against about 131 degrees for equal energies with the same measurement. All forms move the angle in the right direction, but none reached the Young angle in these tests. Quantitative junction behavior with unequal energies remains to be validated.
+### Junctions with unequal energies
+
+A level set field only sees the energies of its own interfaces, so with the 'heterogeneous' form the field of a grain at a junction does not know the energy of the opposite boundary. The MBO and Losasso projections and the 'Lagrange' correction then give angles close to those of equal energies. With the 'Source' correction, `junction_weighting=True` (the default) and an interface energy function, `get_junction_weights()` gives each of the three domains a, b and c at a junction the weight $w_a = \bar e/e_a$, with the domain energies $e_a = (\gamma_{ab} + \gamma_{ac} - \gamma_{bc})/2$ (Zhao et al. 1996) and their mean $\bar e$. For a T junction this is the weight ratio $1/(2R - 1)$ of Li and Bernacki (2025). The weights act within `junction_width` grid spacings (by default the band width) of the third domain and are blended to 1 further away.
+
+The traveling T junction of Hallberg and Bulatov (2019, Fig. 4) has the analytical solution of Garcke et al. (1999). The vertical boundary has the energy $\gamma_v$ and the two curved boundaries $R\gamma_v$, which gives the dihedral angle $\chi = 2\arccos(1/(2R))$ and the speed $v = \mu R\gamma_v(\pi - \chi)/L$ for the width $L$. The table gives, with junction weights, the angle between the boundary tangents extrapolated to the junction and the angle $\chi_v = \pi - vL/(\mu R\gamma_v)$ from the measured junction speed, for widths of 64 grid points (example 02) and 128 grid points.
+
+| $R$ | exact $\chi$ | tangents, L = 64 | $\chi_v$, L = 64 | $\chi_v$, L = 128 |
+|---|---|---|---|---|
+| 0.6 | 67.1 | 61.4 | 61.7 | 58.2 |
+| 0.75 | 96.4 | 94.6 | 94.8 | 94.7 |
+| 1 | 120.0 | 119.8 | 119.7 | 119.8 |
+| 1.5 | 141.1 | 140.7 | 140.6 | 140.6 |
+| 2 | 151.0 | 150.5 | 150.4 | 150.3 |
+| 3 | 160.8 | 160.2 | 160.1 | 160.1 |
+| 5 | 168.5 | 168.2 | 168.2 | 168.0 |
+
+Without junction weights, the 'heterogeneous' form gave about 120 degrees for all $R$ with either the MBO or the 'Source' correction, and speeds wrong by the corresponding factor (0.55 for $R = 0.6$, 3.1 for $R = 3$). The 'gradient' form with MBO gave 97.6 degrees for $R = 0.6$ and 149.7 degrees for $R = 2$ at L = 64, but for larger $R$ it overshoots. The junction moved at 64 percent of the exact speed for $R = 3$ and stopped for $R = 5$.
+
+With junction weights, the deviations do not decrease with resolution. They are within 2 degrees for $R \ge 0.75$ and grow close to wetting ($R \to 1/2$). For $R = 0.6$, doubling `source_strength` brought the junction speed from 5 to 2 percent above the exact value, while four times the default destabilized the junction. Within a grid spacing or two of a junction the level sets do not form a sharp corner, and the junction point lies a fraction of a grid spacing (0.1 to 0.9 grid spacings in the test) from the intersection of the boundary tangents. Angles measured on a small circle around the junction point found from the level sets are therefore biased by an amount that decreases with the radius of the circle. Example 02 measures the angle from the boundary tangents extrapolated to the junction instead.
 
 ## Interaction Corrections
 
 - **'MBO'** and **'Losasso'** are projections applied by `do_interaction_correction()`. They give the same zero contours.
 - **'Lagrange'** adds $-\mu\lambda(\sum_j H(\phi_j) - 1)$ to the evolution of every field, with one global multiplier $\lambda$ evaluated from the previous step (Zhao et al. 1996, Hallberg and Bulatov 2019). A single multiplier leaves small voids at junctions.
-- **'Source'** adds $-w_i\Lambda(\sum_j H(\phi_j) - 1)$ with $\Lambda$ = `source_strength` $\sqrt{\mu\gamma/\Delta t}$ and per domain weights $w_i$ set with `set_domain_source_weights()` (Li and Bernacki 2025, 2026).
+- **'Source'** adds $-w_i\Lambda(\sum_j H(\phi_j) - 1)$ with $\Lambda$ = `source_strength` $\sqrt{\mu\gamma/\Delta t}$ (Li and Bernacki 2025, 2026). The weights $w_i$ are 1 by default. Per domain weights can be set with `set_domain_source_weights()`. With `junction_weighting=True` and an interface energy function, the weights near junctions follow from the local pair energies, see below. Both kinds of weights multiply.
 
 With 'Lagrange' and 'Source', `do_interaction_correction()` only reports voids and overlaps.
 

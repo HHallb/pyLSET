@@ -13,14 +13,14 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - Curvature driven evolution with explicit strong stability preserving Runge–Kutta schemes and an automatic time step.
 - Interface mobility and energy as constants, fields or functions of the two domains and the interface normal, with neighbor identification at junctions, misorientation utilities (Read–Shockley energy, sigmoidal mobility) and 'heterogeneous', 'gradient' and 'stiffness' (inclination dependent, 2D) formulations.
 - Reinitialization by a second order reinitialization equation with subcell resolution ('PDE'), fast sweeping ('FSM'), fast marching ('FMM') or exact distances to the extracted interface ('Brute').
-- Interaction correction of voids and overlaps by projection ('MBO', 'Losasso') or by source terms ('Lagrange' with a global multiplier, 'Source' with per domain weights).
+- Interaction correction of voids and overlaps by projection ('MBO', 'Losasso') or by source terms ('Lagrange' with a global multiplier, 'Source' with per domain weights). With an energy function, the 'Source' weights near junctions follow from the local pair energies, which reproduces the equilibrium junction angles and the junction speed of unequal energies (see example 02).
 - A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a zero flux (90 degree) contact condition where interfaces meet immobile surfaces.
 - CPU or GPU execution and selectable floating point precision.
 - Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for ParaView, and a pyLSET HDF5 format.
 
 ## Planned
 
-- Quantitative validation of junction angles for unequal interface energies, inclination dependence in 3D and contact angles other than 90 degrees.
+- Validation of junctions with unequal energies in 3D and in polycrystals, inclination dependence in 3D and contact angles other than 90 degrees.
 - Stored energy driving forces.
 - A semi implicit or spectral option for curvature flow.
 - Sparse storage for large 3D data sets.

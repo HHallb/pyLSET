@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Junction weights of the 'Source' correction (`junction_weighting`, `junction_width`, `get_junction_weights()`). Near a junction between domains a, b and c, the pair energies are split into domain energies `e_a = (gamma_ab + gamma_ac - gamma_bc)/2` (Zhao et al. 1996) and domain a gets the weight `e_mean/e_a`. For a T junction this is the weight ratio of Li and Bernacki. In the traveling T junction test the dihedral angles and the junction speed follow the analytical solution within 2 degrees for energy ratios from 0.75 to 5, and within 6 to 9 degrees for 0.6, close to wetting.
+- Example notebook `ex02_triple_junction.ipynb` on a triple junction with anisotropic grain boundary energy.
+- Tests of the junction weights and of the traveling T junction (34 tests).
+
 ## 0.0.1 (24 November 2026)
 
 First code skeleton.
@@ -25,5 +33,5 @@ First code skeleton.
 ### Known limitations
 
 - The interaction correction must be applied to reinitialized fields. The recommended loop reinitializes, corrects and reinitializes every 10 to 20 steps.
-- Junction angles with unequal interface energies move in the right direction with all formulations but did not reach the Young angle in the tests so far.
+- Junction angles with unequal interface energies are only reproduced with the 'Source' correction and junction weights (see Unreleased). The projections 'MBO' and 'Losasso' and the 'Lagrange' correction give angles close to those of equal energies.
 - 'Brute' is 2D only.
