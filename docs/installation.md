@@ -19,4 +19,4 @@ Optional dependencies are available as extras.
 
 For example, `pip install -e ".[fmm,edt]"`.
 
-To use a GPU, install a PyTorch build with CUDA support and set `device_type='gpu'` (the default) and `device_number` in the configuration.
+To use a GPU, install a PyTorch build with CUDA support and set `device_type='GPU'` (the default) and `device_number` in the configuration.

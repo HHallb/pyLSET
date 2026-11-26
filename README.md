@@ -9,10 +9,11 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - One signed distance function `phi` per domain, positive inside, or optional coloring that stores domains that are not neighbors in shared fields to reduce memory use, with dynamic recoloring that prevents domains sharing a field from merging.
 - Signed distance fields from pixel or voxel label arrays (for example grain maps from diffraction contrast tomography) with the methods 'EDT', 'FMM', 'FSM' and 'Brute'.
 - Curvature driven evolution with explicit strong stability preserving Runge–Kutta schemes and an automatic time step.
-- Interface mobility and energy as constants, fields or functions of the two domains and the interface normal, with neighbor identification at junctions, misorientation utilities (Read–Shockley energy, sigmoidal mobility) and 'heterogeneous', 'gradient' and 'stiffness' (inclination dependent, 2D) formulations.
+- Interface mobility and energy as constants, fields or functions of the two domains and the interface normal, with neighbor identification at junctions, misorientation utilities (Read–Shockley energy, sigmoidal mobility) and 'Heterogeneous', 'Gradient' and 'Stiffness' (inclination dependent, 2D) formulations.
 - Reinitialization by a second order reinitialization equation with subcell resolution ('PDE'), fast sweeping ('FSM'), fast marching ('FMM') or exact distances to the extracted interface ('Brute').
 - Interaction correction of voids and overlaps by projection ('MBO', 'Losasso') or by source terms ('Lagrange' with a global multiplier, 'Source' with per domain weights). With an energy function, the 'Source' weights near junctions follow from the local pair energies, which reproduces the equilibrium junction angles and the junction speed of unequal energies (see example 02).
 - Stored energy per domain as an additional driving force, so that domains grow into neighbors with higher stored energy, as in recrystallization.
+- Advection of the interfaces by a prescribed velocity field, given as arrays or as a function of position and time, with first order upwind, second order ENO or fifth order WENO differences (with the weights of Jiang and Peng or, by default, of Borges et al.).
 - A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a Neumann contact condition (zero normal derivative, so that interfaces meet immobile surfaces at 90 degrees) or a Dirichlet contact condition (interfaces pinned where they meet immobile surfaces).
 - CPU or GPU execution and selectable floating point precision.
 - Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for ParaView, and a pyLSET HDF5 format.
@@ -39,7 +40,7 @@ Optional dependencies are installed with `pip install -e ".[fmm]"` (scikit-fmm f
 ```python
 import pylset
 
-sim = pylset.setup_simulation([128.0, 128.0], [128, 128], device_type='cpu', use_coloring=True)
+sim = pylset.setup_simulation([128.0, 128.0], [128, 128], device_type='CPU', use_coloring=True)
 labels = sim.do_voronoi_labels(60, seed=7)   # or a grain map from experiments
 sim.set_phi(sim.do_sdf(labels))
 

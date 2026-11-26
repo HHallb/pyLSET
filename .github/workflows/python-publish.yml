@@ -1,0 +1,103 @@
+# Build pyLSET and upload it to PyPI when a GitHub release is published.
+#
+# Uploads use PyPI trusted publishing, so no API token is stored in GitHub.
+# One time setup on pypi.org (Account settings > Publishing > Add a new pending publisher):
+#   PyPI project name: pylset
+#   Owner:             HHallb
+#   Repository name:   pyLSET
+#   Workflow name:     python-publish.yml
+#   Environment name:  pypi
+# and on GitHub (Settings > Environments) an environment named "pypi".
+#
+# The release tag must match the version in pyproject.toml, for example
+# tag v0.1.0 for version = "0.1.0".
+#
+# Running the workflow by hand (Actions > Upload Python Package > Run workflow)
+# builds and checks the package and uploads it to TestPyPI instead. That needs a
+# second pending publisher on test.pypi.org with environment name "testpypi".
+
+name: Upload Python Package
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check that the release tag matches the package version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          if [ "${TAG#v}" != "$VERSION" ]; then
+            echo "Release tag $TAG does not match version $VERSION in pyproject.toml"
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Install the wheel and import it
+        run: |
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "import pylset, pylset_base, pylset_grid, pylset_io, pylset_pre; print('pylset imported from', pylset.__file__)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dists
+          path: dist/
+
+  publish-pypi:
+    name: Upload to PyPI
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/pylset/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dists
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-testpypi:
+    name: Upload to TestPyPI
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/pylset/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dists
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true

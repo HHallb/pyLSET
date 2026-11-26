@@ -5,8 +5,215 @@
 import numpy as np
 import datetime
 import torch
-from typing import Union, List, Dict, Any, Tuple, Optional
+from typing import Union, List, Dict, Any, Tuple, Optional, Sequence
 from pylset_grid import setup_grid
+
+_COMPILED_CURVATURE = None
+
+
+def _curvature_flow_padded(P, hs, nd: int, lead: int, eps: float):
+    """
+    Curvature flow term of `setup_base.get_curvature_flow_term()` from a field padded
+    by one ghost layer, written for torch.compile (the same operations and order).
+    """
+    n = [P.shape[lead + b] - 2 for b in range(nd)]
+
+    def at(*pairs):
+        shift = [0] * nd
+        for a, v in pairs:
+            shift[a] += v
+        return P[tuple([slice(None)] * lead + [slice(1 + shift[a], 1 + shift[a] + n[a]) for a in range(nd)])]
+    grad = [(at((a, 1)) - at((a, -1))) / (2.0 * hs[a]) for a in range(nd)]
+    grad2 = grad[0] * grad[0]
+    for g in grad[1:]:
+        grad2 = grad2 + g * g
+    c = at()
+    num = None
+    for a in range(nd):
+        faa = ((at((a, 1)) + at((a, -1))) - 2.0 * c) / (hs[a] ** 2)
+        t = (grad2 - grad[a] * grad[a]) * faa
+        num = t if num is None else num + t
+        for b in range(a + 1, nd):
+            fab = (((at((a, 1), (b, 1)) - at((a, 1), (b, -1))) - at((a, -1), (b, 1))) + at((a, -1), (b, -1))) \
+                / (4.0 * hs[a] * hs[b])
+            num = num - ((2.0 * grad[a]) * grad[b]) * fab
+    return num / torch.clamp(grad2, min=eps)
+
+
+_COMPILED_ADVECTION = None
+_RECOMPILE_LIMIT = 64
+
+
+def _compile(fn):
+    """
+    torch.compile with static shapes. Each grid shape, grid spacing and scheme gives
+    its own compiled version, so torch's limit on the number of versions of a
+    function (8 by default) is raised to `_RECOMPILE_LIMIT`. Beyond the limit torch
+    silently runs the function uncompiled.
+    """
+    try:
+        import torch._dynamo
+        cfg = torch._dynamo.config
+        name = 'recompile_limit' if hasattr(cfg, 'recompile_limit') else 'cache_size_limit'
+        if getattr(cfg, name) < _RECOMPILE_LIMIT:
+            setattr(cfg, name, _RECOMPILE_LIMIT)
+    except (ImportError, AttributeError):                             # pragma: no cover
+        pass
+    return torch.compile(fn, dynamic=False)
+
+
+_ADVECTION_WIDTH = {'Upwind': 1, 'ENO2': 2, 'WENO5': 3, 'WENO5Z': 3}
+_SLAB_POINTS = 1 << 18             # points per slab of the eager curvature and advection terms
+
+
+def _advection_padded(P, us, hs, nd: int, lead: int, scheme: str, eps: float = 1.0e-6):
+    """
+    Upwind approximation of `u . grad f` from a field padded by the ghost width of
+    `scheme` ('Upwind', 'ENO2', 'WENO5' or 'WENO5Z'), written for torch.compile.
+
+    Along each axis the one sided derivative on the upwind side is written as a
+    central part minus `|u|` times a correction (the numerical dissipation), so
+    that the backward and forward derivatives share their differences and only
+    the correction depends on the sign of `u`. With first differences
+    `d[j] = (f[j+1] - f[j])/h` and second differences `e[j] = d[j+1] - d[j]`,
+    the correction is `e[i-1]/2` for 'Upwind', `(e[i-1] - minmod(e[i-1], e[i-1-s]))/2`
+    with the smaller magnitude taken for 'ENO2' (Osher and Shu 1991), and the
+    WENO correction of Jiang and Peng (2000) for 'WENO5', where `s` is the sign
+    of `u`. 'WENO5Z' uses the same correction with the weights of Borges et al.
+    (2008), `alpha_k = d_k (1 + tau / (eps + IS_k))` with `tau = |IS_0 - IS_2|`.
+    """
+    w = _ADVECTION_WIDTH[scheme]
+    n = [P.shape[lead + b] - 2 * w for b in range(nd)]
+    total = None
+    for a in range(nd):
+        ax = lead + a
+        core = [slice(None)] * lead + [slice(w, w + n[b]) if b != a else slice(None) for b in range(nd)]
+        F = P[tuple(core)]
+        m = n[a] + 2 * w
+        d = (F.narrow(ax, 1, m - 1) - F.narrow(ax, 0, m - 1)) / hs[a]
+        e = d.narrow(ax, 1, m - 2) - d.narrow(ax, 0, m - 2)
+        u = us[a]
+        au = torch.abs(u)
+        pos = u > 0
+        if scheme in ('WENO5', 'WENO5Z'):
+            def sd(k):
+                return d.narrow(ax, k, n[a])
+
+            def se(k):
+                return e.narrow(ax, k, n[a])
+            central = ((sd(2) + sd(3)) * 7.0 - (sd(1) + sd(4))) / 12.0
+            # Arguments of the WENO correction, mirrored for u < 0
+            pa = torch.where(pos, se(0), se(4))
+            pb = torch.where(pos, se(1), se(3))
+            pc = se(2)
+            pd = torch.where(pos, se(3), se(1))
+            is0 = 13.0 * (pa - pb) ** 2 + 3.0 * (pa - 3.0 * pb) ** 2
+            is1 = 13.0 * (pb - pc) ** 2 + 3.0 * (pb + pc) ** 2
+            is2 = 13.0 * (pc - pd) ** 2 + 3.0 * (3.0 * pc - pd) ** 2
+            if scheme == 'WENO5Z':
+                tau = torch.abs(is0 - is2)
+                a0 = 1.0 + tau / (eps + is0)
+                a1 = 6.0 * (1.0 + tau / (eps + is1))
+                a2 = 3.0 * (1.0 + tau / (eps + is2))
+            else:
+                a0 = 1.0 / (eps + is0) ** 2
+                a1 = 6.0 / (eps + is1) ** 2
+                a2 = 3.0 / (eps + is2) ** 2
+            asum = a0 + a1 + a2
+            corr = (a0 / asum) * (pa - 2.0 * pb + pc) / 3.0 + ((a2 / asum) - 0.5) * (pb - 2.0 * pc + pd) / 6.0
+        else:
+            k = w - 1                                 # start of d[i-1] and of e[i-1]
+            central = (d.narrow(ax, k, n[a]) + d.narrow(ax, k + 1, n[a])) * 0.5
+            e0 = e.narrow(ax, k, n[a])
+            if scheme == 'Upwind':
+                corr = 0.5 * e0
+            else:
+                far = torch.where(pos, e.narrow(ax, k - 1, n[a]), e.narrow(ax, k + 1, n[a]))
+                corr = 0.5 * (e0 - torch.where(torch.abs(e0) <= torch.abs(far), e0, far))
+        t = u * central - au * corr
+        total = t if total is None else total + t
+    return total
+
+
+def _advection_axis_eager(F, u, ax: int, n: int, h: float, scheme: str, out, positive: Optional[bool] = None,
+                          eps: float = 1.0e-6) -> None:
+    """
+    Add the upwind `u_a df/dx_a` along the spatial dimension `ax` of `F` to `out`,
+    with in place operations to keep the temporary memory low. `F` is padded by the
+    ghost width of `scheme` along `ax` only, and `n` is the length of `out` along `ax`.
+    The operations are those of `_advection_padded()`. For a constant velocity
+    component, `positive` gives its sign, so that no value is read from the device.
+    """
+    w = _ADVECTION_WIDTH[scheme]
+    m = n + 2 * w
+    d = F.narrow(ax, 1, m - 1) - F.narrow(ax, 0, m - 1)
+    d.div_(h)
+    e = d.narrow(ax, 1, m - 2) - d.narrow(ax, 0, m - 2)
+    scalar = positive is not None
+    au = u.abs()
+    pos = positive if scalar else u > 0
+    if scheme in ('WENO5', 'WENO5Z'):
+        central = d.narrow(ax, 2, n) + d.narrow(ax, 3, n)
+        central.mul_(7.0).sub_(d.narrow(ax, 1, n)).sub_(d.narrow(ax, 4, n)).div_(12.0)
+        out.addcmul_(u, central)
+        del central, d
+
+        def se(k):
+            return e.narrow(ax, k, n)
+        if scalar:
+            pa, pb, pd = (se(0), se(1), se(3)) if pos else (se(4), se(3), se(1))
+        else:
+            pa = torch.where(pos, se(0), se(4))
+            pb = torch.where(pos, se(1), se(3))
+            pd = torch.where(pos, se(3), se(1))
+        pc = se(2)
+        t = pa - pb
+        s0 = t.square().mul_(13.0)
+        t.sub_(pb, alpha=2.0)                           # pa - 3 pb
+        s0.addcmul_(t, t, value=3.0)
+        torch.sub(pb, pc, out=t)
+        s1 = t.square().mul_(13.0)
+        torch.add(pb, pc, out=t)
+        s1.addcmul_(t, t, value=3.0)
+        torch.sub(pc, pd, out=t)
+        s2 = t.square().mul_(13.0)
+        torch.mul(pc, 3.0, out=t).sub_(pd)
+        s2.addcmul_(t, t, value=3.0)
+        if scheme == 'WENO5Z':
+            torch.sub(s0, s2, out=t).abs_()             # tau
+            s0.add_(eps).reciprocal_().mul_(t).add_(1.0)                  # alpha_0
+            s1.add_(eps).reciprocal_().mul_(t).add_(1.0).mul_(6.0)        # alpha_1
+            s2.add_(eps).reciprocal_().mul_(t).add_(1.0).mul_(3.0)        # alpha_2
+        else:
+            s0.add_(eps).square_().reciprocal_()            # alpha_0
+            s1.add_(eps).square_().reciprocal_().mul_(6.0)  # alpha_1
+            s2.add_(eps).square_().reciprocal_().mul_(3.0)  # alpha_2
+        s1.add_(s0).add_(s2)                            # sum of the alphas
+        s0.div_(s1)                                     # omega_0
+        s2.div_(s1).sub_(0.5)                           # omega_2 - 1/2
+        del s1
+        torch.add(pa, pc, out=t).sub_(pb, alpha=2.0)
+        s0.mul_(t).div_(3.0)
+        torch.add(pb, pd, out=t).sub_(pc, alpha=2.0)
+        s0.addcmul_(s2, t, value=1.0 / 6.0)            # the WENO correction
+        out.addcmul_(au, s0, value=-1.0)
+        return
+    k = w - 1                                           # start of d[i-1] and of e[i-1]
+    central = d.narrow(ax, k, n) + d.narrow(ax, k + 1, n)
+    out.addcmul_(u, central, value=0.5)
+    del central, d
+    e0 = e.narrow(ax, k, n)
+    if scheme == 'Upwind':
+        out.addcmul_(au, e0, value=-0.5)
+        return
+    if scalar:
+        far = e.narrow(ax, k - 1, n) if pos else e.narrow(ax, k + 1, n)
+    else:
+        far = torch.where(pos, e.narrow(ax, k - 1, n), e.narrow(ax, k + 1, n))
+    corr = torch.where(e0.abs() <= far.abs(), e0, far)
+    corr.neg_().add_(e0)                                # e0 - minmod
+    out.addcmul_(au, corr, value=-0.5)
+
 
 class setup_base(setup_grid):
 
@@ -42,7 +249,7 @@ class setup_base(setup_grid):
         self._dtype_cpu               = config['dtype_cpu']
         self._dtype_gpu               = config['dtype_gpu']
         self._device_number           = config['device_number']
-        self._device_type             = config['device_type']
+        self._device_type             = str(config['device_type']).upper()
         self._set_num_threads         = config['torch_threads']
         self._set_num_interop_threads = config['torch_threads_interop']
         self._verbose                 = config['verbose']
@@ -53,7 +260,7 @@ class setup_base(setup_grid):
         # Set computing environment (CPU/GPU)
         # ===================================
         n_gpu = torch.cuda.device_count()
-        if self._device_type.upper() == 'GPU':
+        if self._device_type == 'GPU':
             if n_gpu == 0:
                 raise ValueError(f'No GPU available, but GPU requested: device_number={self._device_number}')
             self._device = torch.device(f'cuda:{self._device_number}')
@@ -62,7 +269,7 @@ class setup_base(setup_grid):
                 props = torch.cuda.get_device_properties(self._device_number)
                 print(f'GPU {self._device_number}: {props.name}, {round(props.total_memory/1024**3, 2)} GB')
             torch.cuda.empty_cache()
-        elif self._device_type.upper() == 'CPU':
+        elif self._device_type == 'CPU':
             self._device = torch.device('cpu')
             torch.set_num_threads(self._set_num_threads)
             try:
@@ -74,7 +281,7 @@ class setup_base(setup_grid):
             if self._verbose:
                 print(f"Using {self._set_num_threads} CPU threads.")
         else:
-            raise ValueError(f"device_type must be 'cpu' or 'gpu', got '{self._device_type}'")
+            raise ValueError(f"device_type must be 'CPU' or 'GPU', got '{config['device_type']}'")
         if self._verbose:
             print(f'Using device: {self._device}')
 
@@ -176,9 +383,10 @@ class setup_base(setup_grid):
         tensor : torch.Tensor
             Contiguous tensor on the computing device.
         """
+        # Always a copy, so that in place updates never change the caller's array
         if isinstance(array, torch.Tensor):
-            return array.to(device=self._device, dtype=self._dtype_gpu).contiguous()
-        return torch.as_tensor(np.ascontiguousarray(array), dtype=self._dtype_gpu, device=self._device).contiguous()
+            return array.to(device=self._device, dtype=self._dtype_gpu, memory_format=torch.contiguous_format, copy=True)
+        return torch.tensor(np.asarray(array), dtype=self._dtype_gpu, device=self._device)
 
 # =====================================================================================
 
@@ -196,7 +404,10 @@ class setup_base(setup_grid):
         array : ndarray
             Host copy of the tensor.
         """
-        return tensor.detach().cpu().numpy().astype(self._dtype_cpu, copy=False)
+        host = tensor.detach().cpu()
+        if host.data_ptr() == tensor.data_ptr():
+            host = host.clone()                              # never a view of the fields on a CPU
+        return host.numpy().astype(self._dtype_cpu, copy=False)
 
 # =====================================================================================
 
@@ -248,6 +459,59 @@ class setup_base(setup_grid):
             return torch.roll(f, shifts=-step, dims=dim)
         idx = self._get_mirror_index(axis, step, f.shape[dim], f.device)
         return torch.index_select(f, dim, idx)
+
+# =====================================================================================
+
+    def _fill_ghosts(self, buf: torch.Tensor, lead: int, width: int) -> None:
+        """
+        Fill the `width` ghost layers on each side of a padded field from its interior.
+
+        The spatial axes of `buf` are the last `ndim` dimensions, each padded by
+        `width` cells on both sides. Periodic axes wrap around, and other axes
+        use the even reflection of `get_shifted()`. The axes are filled one
+        after the other, so the corner ghost cells hold the values of shifts
+        along two axes.
+        """
+        w = width
+        for a in range(self._ndim):
+            d = lead + a
+            m = buf.shape[d] - 2 * w
+            if self._bc[a] == 'PERIODIC':
+                buf.narrow(d, 0, w).copy_(buf.narrow(d, m, w))
+                buf.narrow(d, m + w, w).copy_(buf.narrow(d, w, w))
+            else:
+                for g in range(w):
+                    buf.narrow(d, g, 1).copy_(buf.narrow(d, 2 * w - 1 - g, 1))
+                    buf.narrow(d, m + w + g, 1).copy_(buf.narrow(d, m + w - 1 - g, 1))
+
+# =====================================================================================
+
+    def _get_padded(self, f: torch.Tensor, width: int = 1) -> torch.Tensor:
+        """
+        Copy of a field with `width` ghost layers on each side of every spatial axis.
+
+        Shifts of up to `width` cells along any combination of axes are then
+        views of the padded field (see `_get_padded_view()`).
+        """
+        lead = f.dim() - self._ndim
+        buf = f.new_empty(list(f.shape[:lead]) + [n + 2 * width for n in f.shape[lead:]])
+        buf[tuple([slice(None)] * lead + [slice(width, width + n) for n in f.shape[lead:]])].copy_(f)
+        self._fill_ghosts(buf, lead, width)
+        return buf
+
+# =====================================================================================
+
+    def _get_padded_view(self, buf: torch.Tensor, width: int, shift: Sequence[int]) -> torch.Tensor:
+        """
+        View of a padded field shifted by `shift[a]` cells along each spatial axis,
+        so that `view[..., i, j] = f[..., i + shift[0], j + shift[1]]`.
+        """
+        lead = buf.dim() - self._ndim
+        sl = [slice(None)] * lead
+        for a, s in enumerate(shift):
+            n = buf.shape[lead + a] - 2 * width
+            sl.append(slice(width + s, width + s + n))
+        return buf[tuple(sl)]
 
 # =====================================================================================
 
@@ -365,6 +629,71 @@ class setup_base(setup_grid):
 
 # =====================================================================================
 
+    def get_advection_term(self, f: torch.Tensor, velocity: Sequence[Union[float, torch.Tensor]],
+                           scheme: str = 'WENO5Z') -> torch.Tensor:
+        """
+        Upwind approximation of `u . grad f` for the advection equation `f_t + u . grad f = 0`.
+
+        Along each axis the one sided difference on the upwind side of the local
+        velocity component is used (Osher and Fedkiw 2003, Chapter 3), of first
+        order ('Upwind'), second order ENO ('ENO2', Osher and Shu 1991) or fifth
+        order WENO ('WENO5', Jiang and Peng 2000, or 'WENO5Z' with the weights of
+        Borges et al. 2008). The ghost cells follow the boundary conditions
+        (periodic wrap or even reflection).
+
+        Parameters
+        ----------
+        f : torch.Tensor
+            Field with shape `(..., *ndiv)`.
+        velocity : sequence of float or torch.Tensor
+            One velocity component per axis, each a number or a tensor
+            broadcastable to `ndiv`.
+        scheme : str, optional
+            'Upwind', 'ENO2', 'WENO5' or 'WENO5Z' (default).
+
+        Returns
+        -------
+        term : torch.Tensor
+            Approximation of `u . grad f`, with the shape of `f`.
+        """
+        global _COMPILED_ADVECTION
+        nd = self._ndim
+        lead = f.dim() - nd
+        w = _ADVECTION_WIDTH[scheme]
+        us = [u if isinstance(u, torch.Tensor) else torch.tensor(float(u), dtype=f.dtype, device=f.device)
+              for u in velocity]
+        signs = [None if isinstance(u, torch.Tensor) else float(u) > 0.0 for u in velocity]
+        hs = [float(h) for h in self._ddiv]
+        P = self._get_padded(f, w)
+        if getattr(self, '_use_compile', False):
+            if _COMPILED_ADVECTION is None:
+                _COMPILED_ADVECTION = _compile(_advection_padded)
+            return _COMPILED_ADVECTION(P, us, hs, nd, lead, scheme)
+        # Eager: one axis at a time, in slabs along another axis, so that the
+        # temporaries stay at a few slab sizes
+        out = torch.zeros_like(f)
+        n = [int(x) for x in f.shape[lead:]]
+        lead_size = int(np.prod(f.shape[:lead])) if lead else 1
+        for a in range(nd):
+            b = 0 if a != 0 else (1 if nd > 1 else 0)
+            per_slice = lead_size * int(np.prod(n)) // n[b]
+            chunk = n[b] if b == a else max(1, min(n[b], _SLAB_POINTS // max(1, per_slice)))
+            core = [slice(None)] * lead + [slice(w, w + n[c]) if c != a else slice(None) for c in range(nd)]
+            Fa = P[tuple(core)]
+            u = us[a]
+            for i0 in range(0, n[b], chunk):
+                length = min(chunk, n[b] - i0)
+                if b == a:
+                    Fc, oc, uc = Fa, out, u
+                else:
+                    Fc = Fa.narrow(lead + b, i0, length)
+                    oc = out.narrow(lead + b, i0, length)
+                    uc = u.narrow(u.dim() - nd + b, i0, length) if u.dim() and u.shape[u.dim() - nd + b] > 1 else u
+                _advection_axis_eager(Fc, uc, lead + a, n[a], hs[a], scheme, oc, signs[a])
+        return out
+
+# =====================================================================================
+
     def _get_mixed_derivative(self, f: torch.Tensor, a: int, b: int) -> torch.Tensor:
         """
         Central difference approximation of the mixed derivative `d2f/(dx_a dx_b)`.
@@ -396,22 +725,54 @@ class setup_base(setup_grid):
         term : torch.Tensor
             Curvature flow term.
         """
-        # Neighbor values are computed once and reused for all derivatives
-        fp = [self.get_shifted(f, a, 1) for a in range(self._ndim)]
-        fm = [self.get_shifted(f, a, -1) for a in range(self._ndim)]
-        grad = [(fp[a] - fm[a]) / (2.0 * self._ddiv[a]) for a in range(self._ndim)]
-        grad2 = torch.zeros_like(f)
-        for g in grad:
-            grad2.add_(g * g)
-        num = torch.zeros_like(f)
-        for a in range(self._ndim):
-            faa = (fp[a] + fm[a] - 2.0 * f) / self._ddiv[a] ** 2
-            num.add_(faa * (grad2 - grad[a] * grad[a]))
-            for b in range(a + 1, self._ndim):
-                fab = (self.get_shifted(fp[a], b, 1) - self.get_shifted(fp[a], b, -1)
-                       - self.get_shifted(fm[a], b, 1) + self.get_shifted(fm[a], b, -1)) / (4.0 * self._ddiv[a] * self._ddiv[b])
-                num.sub_(2.0 * grad[a] * grad[b] * fab)
-        return num / torch.clamp(grad2, min=eps)
+        # Neighbor values are views of one padded copy of f, and the terms are accumulated in place
+        nd = self._ndim
+        h = [float(v) for v in self._ddiv]
+        P = self._get_padded(f, 1)
+        if getattr(self, '_use_compile', False):
+            global _COMPILED_CURVATURE
+            if _COMPILED_CURVATURE is None:
+                _COMPILED_CURVATURE = _compile(_curvature_flow_padded)
+            return _COMPILED_CURVATURE(P, tuple(h), nd, f.dim() - nd, float(eps))
+
+        def body(P):
+            def at(*pairs):
+                shift = [0] * nd
+                for a, s in pairs:
+                    shift[a] += s
+                return self._get_padded_view(P, 1, shift)
+            grad = []
+            for a in range(nd):
+                grad.append((at((a, 1)) - at((a, -1))).div_(2.0 * h[a]))
+            grad2 = grad[0] * grad[0]
+            for g in grad[1:]:
+                grad2.add_(g * g)
+            c = at()
+            num = None
+            for a in range(nd):
+                faa = (at((a, 1)) + at((a, -1))).sub_(2.0 * c).div_(h[a] ** 2)
+                t = (grad2 - grad[a] * grad[a]).mul_(faa)
+                del faa
+                num = t if num is None else num.add_(t)
+                for b in range(a + 1, nd):
+                    fab = (at((a, 1), (b, 1)) - at((a, 1), (b, -1))).sub_(at((a, -1), (b, 1))).add_(at((a, -1), (b, -1)))
+                    fab.div_(4.0 * h[a] * h[b])
+                    num.sub_((2.0 * grad[a]).mul_(grad[b]).mul_(fab))
+                    del fab
+            del grad
+            return num.div_(grad2.clamp_(min=eps))
+
+        # Slabs along the first spatial axis keep the temporaries small for large fields
+        lead = f.dim() - nd
+        n0 = int(f.shape[lead])
+        chunk = max(1, min(n0, _SLAB_POINTS // max(1, f.numel() // n0)))
+        if chunk >= n0:
+            return body(P)
+        out = torch.empty_like(f)
+        for i0 in range(0, n0, chunk):
+            length = min(chunk, n0 - i0)
+            out.narrow(lead, i0, length).copy_(body(P.narrow(lead, i0, length + 2)))
+        return out
 
 # =====================================================================================
 
@@ -626,9 +987,9 @@ class setup_base(setup_grid):
         Misorientation angle between pairs of crystal orientations.
 
         In 2D, orientations are angles (radians) and `symmetry` is the n-fold
-        rotational symmetry of the crystal (an integer, for example 4 or 6, or
-        'none'). In 3D, orientations are rotation matrices and `symmetry` is
-        'cubic' or 'none'.
+        rotational symmetry of the crystal (an integer, for example 4 or 6,
+        'cubic' for the 4-fold symmetry of a square lattice, or 'none'). In 3D,
+        orientations are rotation matrices and `symmetry` is 'cubic' or 'none'.
 
         Parameters
         ----------
@@ -646,13 +1007,15 @@ class setup_base(setup_grid):
         b = np.asarray(orientation_b, dtype=float)
         if a.ndim == 1:
             d = np.abs(a - b)
-            fold = 1 if str(symmetry).lower() == 'none' else int(symmetry)
+            sym = str(symmetry).lower()
+            fold = 1 if sym == 'none' else 4 if sym == 'cubic' else int(symmetry)
             period = 2.0 * np.pi / fold
             d = np.mod(d, period)
             return np.minimum(d, period - d)
-        delta = np.einsum('nij,nkj->nik', a, b)                      # R_a R_b^T
+        delta = np.matmul(a, np.swapaxes(b, 1, 2))                   # R_a R_b^T
         ops = np.eye(3)[None] if str(symmetry).lower() == 'none' else self.get_cubic_symmetry_operators()
-        traces = np.einsum('sij,nji->ns', ops, delta)                   # tr(S R_a R_b^T)
+        # tr(S R_a R_b^T) = sum_ij S_ij delta_ji for all operators S, as one matrix product
+        traces = delta.reshape(len(delta), 9) @ np.swapaxes(ops, 1, 2).reshape(len(ops), 9).T
         cos_theta = np.clip((np.max(traces, axis=1) - 1.0) / 2.0, -1.0, 1.0)
         return np.arccos(cos_theta)
 

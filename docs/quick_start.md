@@ -7,7 +7,7 @@ import pylset
 
 # Simulation object, 2D since ndiv has two entries
 sim = pylset.setup_simulation([128.0, 128.0], [128, 128],
-                              device_type='cpu', bc_x='Periodic', bc_y='Mirror',
+                              device_type='CPU', bc_x='Periodic', bc_y='Mirror',
                               use_coloring=True)
 
 # Label array with one grain ID per pixel, for example a grain map from experiments

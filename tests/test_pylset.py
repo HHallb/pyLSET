@@ -37,9 +37,9 @@ EXACT_TOL = 1.0e-5 if TEST_DTYPE == torch.float32 else 1.0e-9
 
 
 def make_sim(domain_size, ndiv, **kwargs):
-    cfg = dict(device_type='cpu', torch_threads=4, torch_threads_interop=4, dtype_gpu=TEST_DTYPE)
+    cfg = dict(device_type='CPU', torch_threads=4, torch_threads_interop=4, dtype_gpu=TEST_DTYPE)
     if TEST_DEVICE.startswith('gpu'):
-        cfg['device_type'] = 'gpu'
+        cfg['device_type'] = 'GPU'
         cfg['device_number'] = int(TEST_DEVICE.split(':')[1]) if ':' in TEST_DEVICE else 0
     cfg.update(kwargs)
     return pylset.setup_simulation(domain_size, ndiv, config=cfg)
@@ -205,6 +205,21 @@ class test_reinitialization(unittest.TestCase):
             xz = x[i, 4] + row[i] / (row[i] - row[i + 1])
             self.assertAlmostEqual(xz, x0, delta=1.0e-3)
 
+    def test_pde_reinit_compiled_matches_eager(self):
+        # The compiled iteration must give the same field as the uncompiled one
+        sim = make_sim([48.0, 40.0], [48, 40], band_width=6.0, bc_x='Mirror')
+        _, distorted = self._distorted_circle(sim, 11.3, (23.6, 20.2))
+        phi0 = sim.to_device(distorted)
+        band = sim._get_band_distance()
+        eager = sim.to_host(sim._reinit_pde(phi0, band))
+        sim._use_compile = True
+        try:
+            compiled = sim.to_host(sim._reinit_pde(phi0, band))
+        except Exception as err:
+            self.skipTest(f'torch.compile not available: {err}')
+        tol = 1.0e-10 if TEST_DTYPE == torch.float64 else 1.0e-4
+        self.assertLess(np.max(np.abs(compiled - eager)), tol)
+
     def test_reinit_methods(self):
         R, c = 14.2, (32.3, 31.8)
         for method in ['PDE', 'FSM', 'Brute'] + (['FMM'] if HAVE_SKFMM else []):
@@ -225,10 +240,53 @@ class test_reinitialization(unittest.TestCase):
 
 class test_evolution(unittest.TestCase):
 
+    def test_time_schemes_converge_at_their_order(self):
+        # A circle evolved to t = 8 on a fixed grid with dt = 0.2, 0.1 and 0.05. The differences
+        # between the fields of successive step sizes fall as dt^p, p = 1, 2 and 3
+        def run(scheme, dt):
+            sim = make_sim([48.0, 48.0], [48, 48], update_scheme=scheme, dtime=dt, band_width=None)
+            x, y = sim.get_meshgrid()
+            f = 12.0 - np.sqrt((x - 24.2) ** 2 + (y - 23.9) ** 2)
+            sim.set_phi(np.stack([f, -f]))
+            for _ in range(int(round(8.0 / dt))):
+                sim.do_step_update()
+            self.assertEqual(sim.get_update_scheme(), scheme)
+            return sim.get_phi()[0]
+        for scheme, p in (('Euler', 1.0), ('RK2', 2.0), ('RK3', 3.0)):
+            u = [run(scheme, dt) for dt in (0.2, 0.1, 0.05)]
+            e1, e2 = np.max(np.abs(u[0] - u[1])), np.max(np.abs(u[1] - u[2]))
+            if TEST_DTYPE == torch.float32 and scheme == 'RK3':
+                # The finer difference is at the rounding level of single precision
+                self.assertLess(e2, 1.0e-4)
+                continue
+            order = np.log2(e1 / e2)
+            self.assertGreater(order, p - 0.25, msg=scheme)
+            self.assertLess(order, p + 0.4, msg=scheme)
+
+    def test_option_names_ignore_case(self):
+        sim = make_sim([16.0, 16.0], [16, 16], update_scheme='rk3', contact_condition='pinned',
+                       curvature_form='laplacian', anisotropy_form='STIFFNESS')
+        self.assertEqual(sim.get_update_scheme(), 'RK3')
+        self.assertEqual(sim._contact_condition, 'Pinned')
+        self.assertEqual(sim._curvature_form, 'Laplacian')
+        self.assertEqual(sim._anisotropy_form, 'Stiffness')
+        with self.assertRaises(ValueError):
+            sim.set_curvature_form('Partial')
+        with self.assertRaises(ValueError):
+            make_sim([8.0, 8.0, 8.0], [8, 8, 8], anisotropy_form='Stiffness')
+        sim.set_contact_condition(None)
+        self.assertEqual(sim._contact_condition, 'None')
+        with self.assertRaises(ValueError):
+            sim.set_update_scheme('RK4')
+        with self.assertRaises(ValueError):
+            sim.set_contact_condition('Robin')
+        with self.assertRaises(ValueError):
+            make_sim([16.0, 16.0], [16, 16], device_type='TPU')
+
     def test_shrinking_circle(self):
         # Area of a shrinking circle decreases at the rate 2 pi mu gamma.
         # Reinitialization every 20 steps, see the notes in do_reinitialization().
-        sim = make_sim([64.0, 64.0], [64, 64], interface_mobility=1.0, interface_energy=1.0, curvature_form='full')
+        sim = make_sim([64.0, 64.0], [64, 64], interface_mobility=1.0, interface_energy=1.0, curvature_form='Full')
         labels = sim.do_sphere_labels(16.0, center=(32.1, 31.7))
         sim.set_phi(sim.do_sdf(labels))
         times, areas = [], []
@@ -244,7 +302,7 @@ class test_evolution(unittest.TestCase):
 
     def test_shrinking_sphere(self):
         # R^2 = R0^2 - 4 mu gamma t for a sphere
-        sim = make_sim([40.0, 40.0, 40.0], [40, 40, 40], curvature_form='full')
+        sim = make_sim([40.0, 40.0, 40.0], [40, 40, 40], curvature_form='Full')
         R0 = 12.0
         labels = sim.do_sphere_labels(R0, center=(20.2, 19.7, 20.4))
         sim.set_phi(sim.do_sdf(labels))
@@ -328,6 +386,25 @@ class test_interaction_correction(unittest.TestCase):
 
 class test_interface_properties(unittest.TestCase):
 
+    def test_pair_function_evaluated_per_pair(self):
+        # A function that ignores the normal is evaluated once per pair of domains, with the same result
+        sim = make_sim([8.0, 8.0], [8, 8])
+        rng = np.random.default_rng(3)
+        a, b = rng.integers(1, 30, 500), rng.integers(1, 30, 500)
+        n = rng.normal(size=(500, 2))
+        calls = []
+        def energy(da, db, normal):
+            calls.append(len(da))
+            return 1.0 + 0.01 * np.minimum(da, db) + 0.001 * np.maximum(da, db)
+        def inclined(da, db, normal):
+            return 1.0 + 0.1 * normal[:, 0]
+        self.assertTrue(np.array_equal(sim._eval_pair_function(energy, a, b, n), energy(a, b, n)))
+        self.assertLessEqual(calls[0], 29 * 29)
+        self.assertTrue(np.array_equal(sim._eval_pair_function(inclined, a, b, n), inclined(a, b, n)))
+        self.assertTrue(pylset._reads_argument(inclined, 2))
+        self.assertFalse(pylset._reads_argument(energy, 2))
+        self.assertTrue(pylset._reads_argument(lambda *args: 1.0, 2))
+
     def test_misorientation_and_property_functions(self):
         sim = make_sim([8.0, 8.0, 8.0], [8, 8, 8])
         def rz(t):
@@ -336,6 +413,8 @@ class test_interface_properties(unittest.TestCase):
         self.assertAlmostEqual(float(np.degrees(theta[0])), 10.0, places=6)    # 80 degrees about <001> is 10 with cubic symmetry
         theta2 = sim.get_misorientation_angle(np.array([0.1]), np.array([0.1 + np.radians(80.0)]), symmetry=4)
         self.assertAlmostEqual(float(np.degrees(theta2[0])), 10.0, places=6)
+        theta3 = sim.get_misorientation_angle(np.array([0.1]), np.array([0.1 + np.radians(80.0)]))   # default 'cubic' in 2D
+        self.assertAlmostEqual(float(np.degrees(theta3[0])), 10.0, places=6)
         g = sim.get_read_shockley_energy(np.radians([5.0, 15.0, 40.0]))
         self.assertAlmostEqual(float(g[1]), 1.0)
         self.assertAlmostEqual(float(g[2]), 1.0)
@@ -354,6 +433,30 @@ class test_interface_properties(unittest.TestCase):
         correct = np.array([tuple(sorted((a, b))) in pairs for a, b in zip(nb['domain_a'], nb['domain_b'])])
         self.assertGreater(correct.mean(), 0.99)
         self.assertTrue(np.array_equal(labels.reshape(-1)[nb['index']], nb['domain_a']))
+
+    def test_nearest_point_search(self):
+        # Jump flooding on the device against the exact distance transform, with periodic
+        # wrapping, unequal grid spacings and unsorted points
+        from scipy import ndimage as ndi
+        rng = np.random.default_rng(7)
+        for size, ndiv, bcs in (([60.0, 45.0], [60, 50], ('Periodic', 'Mirror')),
+                                ([24.0, 20.0, 39.0], [24, 16, 30], ('Mirror', 'Periodic', 'Periodic'))):
+            sim = make_sim(size, ndiv, **{f'bc_{c}': b for c, b in zip('xyz', bcs)})
+            index = rng.choice(int(np.prod(ndiv)), 40, replace=False)
+            near = sim._get_nearest_index_device(index, slab_points=500).cpu().numpy()
+            periodic = [b == 'Periodic' for b in bcs]
+            h = np.asarray(sim._ddiv, dtype=float)
+            mask = np.ones(int(np.prod(ndiv)), dtype=bool)
+            mask[index] = False
+            tiled = np.tile(mask.reshape(ndiv), [3 if p else 1 for p in periodic])
+            exact = ndi.distance_transform_edt(tiled, sampling=h)[tuple(slice(n, 2 * n) if p else slice(None) for n, p in zip(ndiv, periodic))]
+            d = np.array(np.unravel_index(index[near], ndiv)) - np.indices(ndiv)
+            for a, (n, p) in enumerate(zip(ndiv, periodic)):
+                if p:
+                    d[a] = (d[a] + n // 2) % n - n // 2
+            dist = np.sqrt(sum((d[a] * h[a]) ** 2 for a in range(len(ndiv))))
+            self.assertLess(np.mean(dist > exact + 1e-9), 0.005)
+            self.assertLess(np.max(dist - exact), 0.35 * h.max())
 
     def test_pair_energy_function(self):
         # An energy of 2 given as a function of the grain pair doubles the area rate
@@ -427,7 +530,7 @@ class test_interface_properties(unittest.TestCase):
         # shrinking circle stays larger along the axes (low stiffness) than along
         # the diagonals, and its area rate stays -2 pi mu gamma0.
         energy = lambda a, b, n: 1.0 + 0.04 * np.cos(4.0 * np.arctan2(n[:, 1], n[:, 0]))
-        sim = make_sim([96.0, 96.0], [96, 96], interface_energy=energy, anisotropy_form='stiffness')
+        sim = make_sim([96.0, 96.0], [96, 96], interface_energy=energy, anisotropy_form='Stiffness')
         c0 = np.array([48.2, 47.9])
         sim.set_phi(sim.do_sdf(sim.do_sphere_labels(30.0, center=c0)))
         times, areas = [], []
@@ -449,7 +552,7 @@ class test_interface_properties(unittest.TestCase):
     def test_neumann_contact_angle(self):
         # A grain boundary meeting an immobile substrate turns to 90 degrees
         angles = {}
-        for cc in ('neumann', 'none'):
+        for cc in ('Neumann', 'None'):
             sim = make_sim([48.0, 32.0], [48, 32], bc_x='Mirror', bc_y='Mirror', contact_condition=cc)
             x, y = sim.get_meshgrid()
             labels = np.where(x < 18.0 + (y - 8.0) * 0.6, 1, 2)
@@ -467,8 +570,8 @@ class test_interface_properties(unittest.TestCase):
                 i = np.flatnonzero((row[:-1] > 0) & (row[1:] <= 0))[0]
                 xs.append(i + 0.5 + row[i] / (row[i] - row[i + 1]))
             angles[cc] = 90.0 - np.degrees(np.arctan((xs[1] - xs[0]) / 4.0))
-        self.assertGreater(angles['neumann'], 87.0)
-        self.assertLess(angles['none'], angles['neumann'] - 3.0)
+        self.assertGreater(angles['Neumann'], 87.0)
+        self.assertLess(angles['None'], angles['Neumann'] - 3.0)
 
     def test_pinned_contact(self):
         # Boundaries pinned where they meet immobile walls: a tilted straight boundary
@@ -477,7 +580,7 @@ class test_interface_properties(unittest.TestCase):
             i = np.flatnonzero((row[:-1] > 0) & (row[1:] <= 0))[0]
             return x[i] + row[i] / (row[i] - row[i + 1])
         for shape, tol in (('tilted', 0.35), ('bump', 0.15)):
-            sim = make_sim([48.0, 32.0], [48, 32], bc_x='Mirror', bc_y='Mirror', contact_condition='pinned')
+            sim = make_sim([48.0, 32.0], [48, 32], bc_x='Mirror', bc_y='Mirror', contact_condition='Pinned')
             x, y = sim.get_meshgrid()
             if shape == 'tilted':
                 xl = 16.0 + (y - 4.0) * 16.0 / 24.0
@@ -663,6 +766,158 @@ class test_coloring(unittest.TestCase):
         ids, field = sim.do_coloring(labels, immobile_ids=[3])
         f3 = field[ids == 3][0]
         self.assertEqual(np.sum(field == f3), 1)
+
+
+class test_advection(unittest.TestCase):
+
+    @staticmethod
+    def _translate(scheme, n, periods=1.0):
+        # Smooth periodic field translated by a constant velocity, back to its start after one period
+        sim = make_sim([1.0, 1.0], [n, n], interface_mobility=0.0, velocity_field=[1.0, 0.5],
+                       advection_scheme=scheme, update_scheme='RK3', band_width=None)
+        x, y = sim.get_meshgrid()
+        f0 = np.sin(2 * np.pi * x) * np.cos(2 * np.pi * y)
+        sim.set_phi(f0[None])
+        dt = 0.25 / n * (32.0 / n) ** (2.0 / 3.0)        # time error below the space error
+        steps = int(np.ceil(2.0 * periods / dt))
+        sim.set_dtime(2.0 * periods / steps)
+        for _ in range(steps):
+            sim.do_step_update()
+        return np.max(np.abs(sim.get_phi()[0] - f0))
+
+    def test_advection_converges_at_scheme_order(self):
+        if TEST_DTYPE == torch.float32:
+            self.skipTest('the fifth order errors are below single precision')
+        weno = [self._translate('WENO5', n) for n in (32, 64)]
+        wenoz = [self._translate('WENO5Z', n) for n in (32, 64)]
+        eno = [self._translate('ENO2', n) for n in (32, 64)]
+        self.assertGreater(weno[0] / weno[1], 2.0 ** 4.2)
+        self.assertGreater(wenoz[0] / wenoz[1], 2.0 ** 4.2)
+        self.assertGreater(eno[0] / eno[1], 2.0 ** 1.4)
+        self.assertLess(weno[1], 1.0e-3)
+        self.assertLess(wenoz[1], 0.5 * weno[1])                # the Z weights are less dissipative
+
+    def test_arrays_are_copied(self):
+        sim = make_sim([1.0, 1.0], [24, 24], interface_mobility=0.0, velocity_field=[1.0, 0.0], band_width=None)
+        x, _ = sim.get_meshgrid()
+        phi = np.sin(2 * np.pi * x)[None].astype(np.float64)
+        keep = phi.copy()
+        sim.set_phi(phi)
+        out = sim.get_phi()
+        out_keep = out.copy()
+        sim.do_step_update()
+        self.assertTrue(np.array_equal(phi, keep))
+        self.assertTrue(np.array_equal(out, out_keep))     # get_phi() returns a copy
+
+    def test_compiled_matches_eager(self):
+        sim = make_sim([1.0, 1.0, 1.0], [20, 18, 16], bc_y='Mirror')
+        g = torch.Generator().manual_seed(1)
+        f = sim.to_device(torch.randn((2, 20, 18, 16), generator=g, dtype=torch.float64).cumsum(1) * 0.1)
+        vel = [sim.to_device(torch.randn((20, 18, 16), generator=g, dtype=torch.float64)), -0.7, 0.4]
+        tol = 1.0e-10 if TEST_DTYPE == torch.float64 else 1.0e-4
+        for scheme in ('Upwind', 'ENO2', 'WENO5', 'WENO5Z'):
+            sim._use_compile = False
+            eager = sim.to_host(sim.get_advection_term(f, vel, scheme))
+            sim._use_compile = True
+            try:
+                compiled = sim.to_host(sim.get_advection_term(f, vel, scheme))
+            except Exception as err:
+                self.skipTest(f'torch.compile not available: {err}')
+            self.assertLess(np.max(np.abs(compiled - eager)) / np.max(np.abs(eager)), tol)
+
+    def test_eager_slabs_match_whole_field(self):
+        import pylset_base
+        sim = make_sim([1.0, 1.0, 1.0], [20, 18, 16], bc_x='Mirror')
+        g = torch.Generator().manual_seed(2)
+        f = sim.to_device(torch.randn((2, 20, 18, 16), generator=g, dtype=torch.float64).cumsum(2) * 0.1)
+        vel = [sim.to_device(torch.randn((20, 1, 16), generator=g, dtype=torch.float64)), 0.3, -1.1]
+        whole = [sim.to_host(sim.get_advection_term(f, vel, s)) for s in ('ENO2', 'WENO5', 'WENO5Z')] \
+            + [sim.to_host(sim.get_curvature_flow_term(f))]
+        saved = pylset_base._SLAB_POINTS
+        pylset_base._SLAB_POINTS = 300
+        try:
+            slabs = [sim.to_host(sim.get_advection_term(f, vel, s)) for s in ('ENO2', 'WENO5', 'WENO5Z')] \
+                + [sim.to_host(sim.get_curvature_flow_term(f))]
+        finally:
+            pylset_base._SLAB_POINTS = saved
+        for a, b in zip(whole, slabs):
+            self.assertLess(np.max(np.abs(a - b)), EXACT_TOL)
+
+    def test_zalesak_disc(self):
+        # Slotted disc after one rigid revolution on a 100 x 100 grid (Zalesak 1979, Enright et al. 2002)
+        miss = {}
+        for scheme in ('WENO5', 'WENO5Z'):
+            sim = make_sim([100.0, 100.0], [100, 100], bc_x='Mirror', bc_y='Mirror', interface_mobility=0.0,
+                           update_scheme='RK3', band_width=None, advection_scheme=scheme)
+            w = np.pi / 314.0
+            sim.set_velocity_field(lambda x, y, t: [w * (50.0 - y), w * (x - 50.0)])
+            x, y = sim.get_meshgrid()
+            qx = np.abs(x - 50.0) - 2.5
+            qy = np.abs(y - 67.5) - 17.5
+            box = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0)
+            phi0 = np.minimum(15.0 - np.hypot(x - 50.0, y - 75.0), box)
+            sim.set_phi(phi0[None])
+            steps = 1257
+            sim.set_dtime(628.0 / steps)
+            for _ in range(steps):
+                sim.do_step_update()
+            phi = sim.get_phi()[0]
+            area0, area = np.sum(phi0 > 0), np.sum(phi > 0)
+            miss[scheme] = np.sum((phi > 0) != (phi0 > 0)) / area0
+            self.assertLess(abs(area - area0) / area0, 0.03)
+            self.assertLess(miss[scheme], 0.06)
+        self.assertLess(miss['WENO5Z'], miss['WENO5'])
+
+    def test_velocity_function_matches_arrays(self):
+        sim = make_sim([1.0, 1.0], [40, 36], interface_mobility=0.0, update_scheme='RK2')
+        x, y = sim.get_meshgrid()
+        u, v = 0.5 - y, x - 0.5
+        phi0 = (0.2 - np.hypot(x - 0.5, y - 0.7))[None]
+        sim.set_velocity_field([u, v])
+        sim.set_phi(phi0)
+        for _ in range(10):
+            sim.do_step_update()
+        a = sim.get_phi()
+        sim2 = make_sim([1.0, 1.0], [40, 36], interface_mobility=0.0, update_scheme='RK2',
+                        velocity_field=lambda x, y, t: [0.5 - y, x - 0.5])
+        sim2.set_phi(phi0)
+        for _ in range(10):
+            sim2.do_step_update()
+        self.assertLess(np.max(np.abs(sim2.get_phi() - a)), EXACT_TOL)
+        self.assertAlmostEqual(sim.get_stable_dtime(), sim2.get_stable_dtime(), places=6)
+
+    def test_stage_times(self):
+        # A linear field moved by u = c t: the RK2 and RK3 stages integrate the velocity exactly
+        # when the velocity is evaluated at the stage times (first order upwind is exact for linear fields)
+        for scheme in ('RK2', 'RK3'):
+            sim = make_sim([64.0, 8.0], [64, 8], bc_x='Mirror', interface_mobility=0.0, update_scheme=scheme,
+                           advection_scheme='Upwind', band_width=None, velocity_field=lambda x, y, t: [0.5 * t, 0.0])
+            x, _ = sim.get_meshgrid()
+            sim.set_phi((x - 30.0)[None])
+            sim.set_dtime(0.4)
+            for _ in range(5):
+                sim.do_step_update()
+            t = sim.get_time()
+            shift = 0.25 * t ** 2                        # integral of 0.5 t
+            self.assertLess(np.max(np.abs(sim.get_phi()[0][28:36] - (x[28:36] - 30.0 - shift))), 1.0e3 * EXACT_TOL)
+
+    def test_stable_dtime_and_options(self):
+        sim = make_sim([2.0, 1.0], [40, 20], interface_mobility=0.0, cfl=0.5, velocity_field=[2.0, -0.5])
+        self.assertAlmostEqual(sim.get_stable_dtime(), 0.5 / (2.0 / 0.05 + 0.5 / 0.05))
+        sim.set_velocity_field(None)
+        self.assertEqual(sim.get_stable_dtime(), float('inf'))
+        with self.assertRaises(ValueError):
+            sim.get_dtime()                                # nothing limits the time step
+        sim.set_advection_scheme('eno2')
+        self.assertEqual(sim.get_advection_scheme(), 'ENO2')
+        with self.assertRaises(ValueError):
+            sim.set_advection_scheme('WENO3')
+        with self.assertRaises(ValueError):
+            sim.set_velocity_field([1.0])                  # one component in 2D
+        with self.assertRaises(ValueError):
+            sim.set_velocity_field([np.zeros((3, 3)), 0.0])
+        with self.assertRaises(ValueError):
+            make_sim([1.0, 1.0], [8, 8], interface_mobility=-1.0)
 
 
 class test_io(unittest.TestCase):

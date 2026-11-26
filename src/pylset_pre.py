@@ -3,6 +3,7 @@
 # See LICENSE file for full license text
 
 import numpy as np
+import os
 import torch
 import time
 from scipy import ndimage as ndi
@@ -249,29 +250,37 @@ class setup_pre(setup_base):
         pairs : ndarray of int, shape (n_pairs, 2)
             Unique pairs `(a, b)` with `a < b` of labels that touch.
         """
-        offsets = [o for o in np.ndindex(*([3] * self._ndim))]
-        offsets = [np.array(o) - 1 for o in offsets]
+        nd = self._ndim
+        offsets = [np.array(o) - 1 for o in np.ndindex(*([3] * nd))]
         # Keep one offset of each pair +o and -o
         offsets = [o for o in offsets if any(o) and tuple(o) > tuple(-o)]
+        span = int(labels.max()) + 3
+        device = getattr(self, '_device', torch.device('cpu'))
+        dtype = torch.int32 if span < 2 ** 31 else torch.int64
+        # Labels shifted by 1 (so -1 maps to 0) with one ghost layer, wrapped on
+        # periodic axes and set to -1 (a value no label has) elsewhere
+        P = torch.as_tensor(np.asarray(labels), device=device).to(dtype) + 1
+        for a in range(nd):
+            if self._bc[a] == 'PERIODIC':
+                lo, hi = P.narrow(a, P.shape[a] - 1, 1), P.narrow(a, 0, 1)
+            else:
+                shape = list(P.shape)
+                shape[a] = 1
+                lo = hi = torch.full(shape, -1, dtype=dtype, device=device)
+            P = torch.cat([lo, P, hi], dim=a)
+        core = P[tuple(slice(1, -1) for _ in range(nd))]
         pairs = []
         for o in offsets:
-            nb = labels
-            valid = np.ones(labels.shape, dtype=bool)
-            for a in range(self._ndim):
-                if o[a] == 0:
-                    continue
-                nb = np.roll(nb, -o[a], axis=a)
-                if self._bc[a] != 'PERIODIC':
-                    edge = [slice(None)] * self._ndim
-                    edge[a] = -1 if o[a] > 0 else 0
-                    valid[tuple(edge)] = False
-            diff = valid & (labels != nb)
-            if np.any(diff):
-                p = np.stack([labels[diff], nb[diff]], axis=1)
-                pairs.append(np.sort(p, axis=1))
+            nb = P[tuple(slice(1 + int(o[a]), P.shape[a] - 1 + int(o[a])) for a in range(nd))]
+            diff = (core != nb) & (nb >= 0)
+            a_, b_ = core[diff].to(torch.int64), nb[diff].to(torch.int64)
+            if a_.numel():
+                # Pairs as single integer keys
+                pairs.append(torch.unique(torch.minimum(a_, b_) * span + torch.maximum(a_, b_)))
         if not pairs:
             return np.zeros((0, 2), dtype=np.int64)
-        return np.unique(np.vstack(pairs), axis=0)
+        keys = torch.unique(torch.cat(pairs)).cpu().numpy()
+        return np.stack([keys // span - 1, keys % span - 1], axis=1)
 
 # =====================================================================================
 
@@ -418,7 +427,7 @@ class setup_pre(setup_base):
             (`do_coloring()`). Defaults to the configuration value `use_coloring`.
         pinned_labels : ndarray of int, shape ndiv, optional
             Continuation of the mobile domains into the immobile domains, for the
-            'pinned' contact condition. Inside immobile domains, the mobile level
+            'Pinned' contact condition. Inside immobile domains, the mobile level
             sets are computed from these labels instead of `labels`, so that
             interfaces between mobile domains continue into the immobile domains
             and stay fixed where they meet them. Values outside immobile domains
@@ -454,7 +463,8 @@ class setup_pre(setup_base):
             in_immobile = np.isin(labels, self._domain_ids[~self._domain_mobile])
             labels_mobile = np.where(in_immobile, pinned_labels, labels)
         phi = np.empty((n_fields, *self._ndiv), dtype=self._dtype_cpu)
-        for k in range(n_fields):
+
+        def build(k):
             ids_k = self._domain_ids[self._domain_field == k]
             mobile_k = bool(self._domain_mobile[self._domain_field == k].any())
             mask  = np.isin(labels_mobile if mobile_k else labels, ids_k)
@@ -463,6 +473,23 @@ class setup_pre(setup_base):
             else:
                 phi0 = np.where(mask, 0.5, -0.5)
                 phi[k] = self.get_sdf_from_field(phi0, method=method, band=band)
+        if method == 'EDT' and n_fields > 1:
+            # The distance transforms release the GIL, so the fields are built in parallel threads
+            from concurrent.futures import ThreadPoolExecutor
+            # Each worker holds about 36 bytes per padded grid point, and the workers may use a
+            # quarter of the physical memory
+            pads = self._get_pad_width(band)
+            per_worker = 36.0 * float(np.prod([n + p[0] + p[1] for n, p in zip(self._ndiv, pads)]))
+            try:
+                budget = 0.25 * os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+            except (AttributeError, ValueError, OSError):
+                budget = 4.0 * per_worker
+            workers = max(1, min(int(self._set_num_threads or 1), n_fields, int(budget // per_worker)))
+            with ThreadPoolExecutor(workers) as pool:
+                list(pool.map(build, range(n_fields)))
+        else:
+            for k in range(n_fields):
+                build(k)
 
         if self._verbose:
             print(f'Time to generate {n_fields} signed distance fields ({method}): {time.time() - tstart:.3f} s')

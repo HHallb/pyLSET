@@ -56,26 +56,29 @@ All parameters can be given in a configuration dictionary or as keyword argument
 | `dtime` | `None` | Time step. `None` gives the explicit stability limit times `cfl` |
 | `cfl` | `0.5` | Safety factor for the automatic time step |
 | `bc_x`, `bc_y`, `bc_z` | `'Periodic'` | Boundary condition per axis, 'Periodic' or 'Mirror' |
-| `interface_mobility` | `1.0` | Interface mobility, a scalar, a field or a function of the two domains and the normal |
+| `interface_mobility` | `1.0` | Interface mobility, a scalar, a field or a function of the two domains and the normal. A scalar zero turns off the curvature motion |
 | `interface_energy` | `1.0` | Interface energy, a scalar, a field or a function of the two domains and the normal |
-| `anisotropy_form` | `'heterogeneous'` | How local energies enter, 'heterogeneous', 'gradient' or 'stiffness' (2D) |
+| `anisotropy_form` | `'Heterogeneous'` | How local energies enter, 'Heterogeneous', 'Gradient' or 'Stiffness' (2D) |
 | `property_smoothing` | `2` | Neighbor averaging passes applied to property fields after extension |
-| `curvature_form` | `'full'` | Discretization of the curvature term, 'full' or 'laplacian' (see below) |
-| `update_scheme` | `'rk2'` | 'euler', 'rk2' or 'rk3' |
+| `curvature_form` | `'Full'` | Discretization of the curvature term, 'Full' or 'Laplacian' (see below) |
+| `update_scheme` | `'RK2'` | 'Euler', 'RK2' or 'RK3' |
 | `sdf_method` | `'EDT'` | Method used by `do_sdf()`, 'EDT', 'FMM', 'FSM' or 'Brute' |
 | `reinit_method` | `'PDE'` | Method used by `do_reinitialization()`, 'PDE', 'FSM', 'FMM' or 'Brute' |
 | `reinit_iterations` | `None` | Pseudo time iterations for 'PDE'. `None` covers the band |
+| `use_compile` | `False` | Evaluate the curvature term, the advection term and the 'PDE' reinitialization iterations with functions compiled by `torch.compile` (see Numerical Notes) |
 | `band_width` | `6.0` | Band half width in grid spacings. Values outside are clamped |
 | `correction_method` | `'MBO'` | Interaction correction, 'MBO', 'Losasso', 'Lagrange' or 'Source' |
 | `source_strength` | `1.0` | Scale of the 'Source' correction relative to $\sqrt{\mu\gamma/\Delta t}$ |
 | `junction_weighting` | `True` | Weights of the 'Source' correction near junctions from the local pair energies (needs an energy function) |
 | `junction_width` | `None` | Distance in grid spacings from a junction within which the junction weights act. `None` uses `band_width` |
 | `stored_energy` | `None` | Stored energy per domain as a dict of domain ID and value, see `set_stored_energy()` |
-| `contact_condition` | `'neumann'` | Condition where interfaces meet immobile domains, 'neumann', 'pinned' or 'none' |
+| `velocity_field` | `None` | Prescribed velocity that advects the mobile fields, a list of components or a function of the coordinates and time, see `set_velocity_field()` |
+| `advection_scheme` | `'WENO5Z'` | Discretization of the advection term, 'Upwind', 'ENO2', 'WENO5' or 'WENO5Z' |
+| `contact_condition` | `'Neumann'` | Condition where interfaces meet immobile domains, 'Neumann', 'Pinned' or 'None' |
 | `use_coloring` | `False` | Group domains in shared fields |
 | `coloring_separation` | `2` | Graph distance separation for shared fields |
-| `field_batch_size` | `8` | Number of fields processed together in a time step, `None` for all at once |
-| `device_type` | `'gpu'` | 'cpu' or 'gpu' |
+| `field_batch_size` | `'Auto'` | Number of fields processed together in a time step. 'Auto' fills about half a million grid points, `None` takes all at once |
+| `device_type` | `'GPU'` | 'CPU' or 'GPU' |
 | `device_number` | `0` | GPU number |
 | `dtype_cpu` | `np.double` | Floating point type of host arrays |
 | `dtype_gpu` | `torch.float64` | Floating point type of device tensors, `torch.float32` or `torch.float64` |
@@ -93,8 +96,8 @@ $$
 
 The parameter `curvature_form` selects how the right hand side is evaluated.
 
-- **'full'** evaluates the expression above with central differences, written as $(|\nabla\phi|^2\Delta\phi - \nabla\phi\cdot H\nabla\phi)/|\nabla\phi|^2$, where $H$ is the Hessian of $\phi$. It gives the correct normal velocity $\mu\gamma\kappa$ of every level set of $\phi$ whether or not $\phi$ is a signed distance function.
-- **'laplacian'** evaluates $\mu\gamma\Delta\phi$. For a signed distance function, $|\nabla\phi| = 1$ and the two expressions are equal (Osher and Fedkiw 2003, Bernacki et al. 2011). The Laplacian is cheaper and linear in $\phi$, which is what semi implicit and spectral schemes need. Between reinitializations $\phi$ drifts from a signed distance function, and the Laplacian then no longer equals the curvature term. For a shrinking circle with reinitialization every 20 steps, the 'laplacian' form gives an area rate about 12 percent too high and the 'full' form one within 0.5 percent of the exact value.
+- **'Full'** evaluates the expression above with central differences, written as $(|\nabla\phi|^2\Delta\phi - \nabla\phi\cdot H\nabla\phi)/|\nabla\phi|^2$, where $H$ is the Hessian of $\phi$. It gives the correct normal velocity $\mu\gamma\kappa$ of every level set of $\phi$ whether or not $\phi$ is a signed distance function.
+- **'Laplacian'** evaluates $\mu\gamma\Delta\phi$. For a signed distance function, $|\nabla\phi| = 1$ and the two expressions are equal (Osher and Fedkiw 2003, Bernacki et al. 2011). The Laplacian is cheaper and linear in $\phi$, which is what semi implicit and spectral schemes need. Between reinitializations $\phi$ drifts from a signed distance function, and the Laplacian then no longer equals the curvature term. For a shrinking circle with reinitialization every 20 steps, the 'Laplacian' form gives an area rate about 12 percent too high and the 'Full' form one within 0.5 percent of the exact value.
 
 ## The Time Loop
 
@@ -110,6 +113,8 @@ for step in range(1, n_steps + 1):
         sim.do_recoloring()          # with coloring
         sim.do_property_update()     # with property functions or stored energy
 ```
+
+With coloring and many domains, calling `do_recoloring(reinitialize=False)` before the first reinitialization saves the reinitialization of the fields that recoloring changes, since the reinitialization that follows covers all fields.
 
 The reinitialization before the correction matters. Applied to fields that are not signed distance functions, the MBO correction gives wrong junction angles. In a T junction test with equal energies, correcting every step but reinitializing only every 20 steps left the angles near 160 degrees, while reinitializing before each correction brought them close to 120 degrees.
 
@@ -129,17 +134,17 @@ for step in range(1, n_steps + 1):
 
 Interface energy and mobility can be constants, fields of local values, or functions `f(domain_a, domain_b, normal)` of the two domains on either side of an interface and the unit normal pointing from `domain_a` into `domain_b`. A function must be symmetric, `f(a, b, n) = f(b, a, -n)`. Domain orientations are set with `set_domain_orientations()` (angles in 2D, rotation matrices in 3D), and `get_misorientation_angle()`, `get_read_shockley_energy()` and `get_sigmoidal_mobility()` help build such functions.
 
-`do_property_update()` evaluates the functions. It finds, at every grid point near an interface, the domains on either side with the neighbor identification of Hallberg and Bulatov (2019). Among the fields present at a point, the neighbor is the one whose normal is most nearly opposite to the own normal, which works unchanged at triple junctions and quadruple points. The values at the interface points are extended to the whole grid by taking the value of the nearest interface point, followed by `property_smoothing` passes of neighbor averaging.
+`do_property_update()` evaluates the functions. It finds, at every grid point near an interface, the domains on either side with the neighbor identification of Hallberg and Bulatov (2019). Among the fields present at a point, the neighbor is the one whose normal is most nearly opposite to the own normal, which works unchanged at triple junctions and quadruple points. The values at the interface points are extended to the whole grid by taking the value of the nearest interface point, followed by `property_smoothing` passes of neighbor averaging. This is the closest point extension of Malladi, Sethian and Vemuri (1995), which keeps a value nearly constant along the normals (Sethian 1999, Chapter 11). The nearest interface points are found once per call and shared by all properties. On a GPU they are found on the device by jump flooding (Rong and Tan 2006), on a CPU by the exact distance transform of SciPy.
 
 The parameter `anisotropy_form` selects how a varying energy enters the evolution.
 
-- **'heterogeneous'** multiplies the curvature term by the local $\mu\gamma$. It is the simplest form, but it does not reproduce Young's law at junctions with unequal energies (Murgas et al. 2021).
-- **'gradient'** adds $-\mu\nabla\gamma\cdot\nabla\phi$, the 'HetGrad' form of Fausty et al. (2018), which acts where the energy varies, that is near junctions. The sign is opposite to that of the variation of $\int\gamma\,\mathrm{d}s$ with a spatially varying $\gamma$, $\nabla\cdot(\gamma\nabla\phi/|\nabla\phi|)|\nabla\phi| = \gamma|\nabla\phi|\nabla\cdot(\nabla\phi/|\nabla\phi|) + \nabla\gamma\cdot\nabla\phi$. Murgas et al. (2021) found that it can move boundaries in the wrong direction. With the energy field of pyLSET, which is extended from the nearest interface point, the energetic sign gave worse junction angles than the 'HetGrad' sign.
-- **'stiffness'** (2D) replaces $\gamma$ by the interface stiffness $\gamma + \gamma''$, where the derivative is taken with respect to the inclination angle. This gives the weighted curvature flow of inclination dependent energies, including the torque contribution. Points where the stiffness is negative, where the problem is ill posed, are reported and raised to $0.05\gamma$.
+- **'Heterogeneous'** multiplies the curvature term by the local $\mu\gamma$. It is the simplest form, but it does not reproduce Young's law at junctions with unequal energies (Murgas et al. 2021).
+- **'Gradient'** adds $-\mu\nabla\gamma\cdot\nabla\phi$, the 'HetGrad' form of Fausty et al. (2018), which acts where the energy varies, that is near junctions. The sign is opposite to that of the variation of $\int\gamma\,\mathrm{d}s$ with a spatially varying $\gamma$, $\nabla\cdot(\gamma\nabla\phi/|\nabla\phi|)|\nabla\phi| = \gamma|\nabla\phi|\nabla\cdot(\nabla\phi/|\nabla\phi|) + \nabla\gamma\cdot\nabla\phi$. Murgas et al. (2021) found that it can move boundaries in the wrong direction. With the energy field of pyLSET, which is extended from the nearest interface point, the energetic sign gave worse junction angles than the 'HetGrad' sign.
+- **'Stiffness'** (2D) replaces $\gamma$ by the interface stiffness $\gamma + \gamma''$, where the derivative is taken with respect to the inclination angle. This gives the weighted curvature flow of inclination dependent energies, including the torque contribution. Points where the stiffness is negative, where the problem is ill posed, are reported and raised to $0.05\gamma$.
 
 ### Junctions with unequal energies
 
-A level set field only sees the energies of its own interfaces, so with the 'heterogeneous' form the field of a grain at a junction does not know the energy of the opposite boundary. The MBO and Losasso projections and the 'Lagrange' correction then give angles close to those of equal energies. With the 'Source' correction, `junction_weighting=True` (the default) and an interface energy function, `get_junction_weights()` gives each of the three domains a, b and c at a junction the weight $w_a = \bar e/e_a$, with the domain energies $e_a = (\gamma_{ab} + \gamma_{ac} - \gamma_{bc})/2$ (Zhao et al. 1996) and their mean $\bar e$. For a T junction this is the weight ratio $1/(2R - 1)$ of Li and Bernacki (2025). The weights act within `junction_width` grid spacings (by default the band width) of the third domain and are blended to 1 further away.
+A level set field only sees the energies of its own interfaces, so with the 'Heterogeneous' form the field of a grain at a junction does not know the energy of the opposite boundary. The MBO and Losasso projections and the 'Lagrange' correction then give angles close to those of equal energies. With the 'Source' correction, `junction_weighting=True` (the default) and an interface energy function, `get_junction_weights()` gives each of the three domains a, b and c at a junction the weight $w_a = \bar e/e_a$, with the domain energies $e_a = (\gamma_{ab} + \gamma_{ac} - \gamma_{bc})/2$ (Zhao et al. 1996) and their mean $\bar e$. For a T junction this is the weight ratio $1/(2R - 1)$ of Li and Bernacki (2025). The weights act within `junction_width` grid spacings (by default the band width) of the third domain and are blended to 1 further away.
 
 The traveling T junction of Hallberg and Bulatov (2019, Fig. 4) has the analytical solution of Garcke et al. (1999). The vertical boundary has the energy $\gamma_v$ and the two curved boundaries $R\gamma_v$, which gives the dihedral angle $\chi = 2\arccos(1/(2R))$ and the speed $v = \mu R\gamma_v(\pi - \chi)/L$ for the width $L$. The table gives, with junction weights, the angle between the boundary tangents extrapolated to the junction and the angle $\chi_v = \pi - vL/(\mu R\gamma_v)$ from the measured junction speed, for widths of 64 grid points (example 02) and 128 grid points.
 
@@ -153,7 +158,7 @@ The traveling T junction of Hallberg and Bulatov (2019, Fig. 4) has the analytic
 | 3 | 160.8 | 160.2 | 160.1 | 160.1 |
 | 5 | 168.5 | 168.2 | 168.2 | 168.0 |
 
-Without junction weights, the 'heterogeneous' form gave about 120 degrees for all $R$ with either the MBO or the 'Source' correction, and speeds wrong by the corresponding factor (0.55 for $R = 0.6$, 3.1 for $R = 3$). The 'gradient' form with MBO gave 97.6 degrees for $R = 0.6$ and 149.7 degrees for $R = 2$ at L = 64, but for larger $R$ it overshoots. The junction moved at 64 percent of the exact speed for $R = 3$ and stopped for $R = 5$.
+Without junction weights, the 'Heterogeneous' form gave about 120 degrees for all $R$ with either the MBO or the 'Source' correction, and speeds wrong by the corresponding factor (0.55 for $R = 0.6$, 3.1 for $R = 3$). The 'Gradient' form with MBO gave 97.6 degrees for $R = 0.6$ and 149.7 degrees for $R = 2$ at L = 64, but for larger $R$ it overshoots. The junction moved at 64 percent of the exact speed for $R = 3$ and stopped for $R = 5$.
 
 With junction weights, the deviations do not decrease with resolution. They are within 2 degrees for $R \ge 0.75$ and grow close to wetting ($R \to 1/2$). For $R = 0.6$, doubling `source_strength` brought the junction speed from 5 to 2 percent above the exact value, while four times the default destabilized the junction. Within a grid spacing or two of a junction the level sets do not form a sharp corner, and the junction point lies a fraction of a grid spacing (0.1 to 0.9 grid spacings in the test) from the intersection of the boundary tangents. Angles measured on a small circle around the junction point found from the level sets are therefore biased by an amount that decreases with the radius of the circle. Example 02 measures the angle from the boundary tangents extrapolated to the junction instead.
 
@@ -169,6 +174,45 @@ where $\kappa$ has the sign that makes a convex domain shrink. A domain thus gro
 
 In tests against exact solutions, a flat boundary moves at the speed $\mu\Delta E$ to within 0.1 percent with both the MBO and the 'Source' correction. A circle of radius $R$ follows $\mathrm{d}R/\mathrm{d}t = \mu(\Delta E - \gamma/R)$ to within 0.25 grid spacings, growing above the critical radius $\gamma/\Delta E$ and shrinking below it.
 
+## Advection by a Prescribed Velocity
+
+A velocity field $\mathbf{u}(\mathbf{x},t)$ set by `set_velocity_field()` (or the config key `velocity_field`) carries all mobile fields, which then follow
+
+$$\phi_t + \mathbf{u}\cdot\nabla\phi = R,$$
+
+where $R$ holds the curvature, stored energy and correction terms. Immobile fields are not moved. The velocity is a list of components, each a number or an array that broadcasts to the grid, or a function `u(x, y, t)` (`u(x, y, z, t)` in 3D) of the time and of the cell center coordinates, which it receives as torch tensors on the device that broadcast against each other. A function is evaluated at the stage times of the update scheme, and its values are kept for the stages of a step. With `interface_mobility=0` the interfaces only move with the flow, and the curvature term is skipped.
+
+The term $\mathbf{u}\cdot\nabla\phi$ is discretized along each axis with the one sided difference on the upwind side of the local velocity component (Osher and Fedkiw 2003, Chapter 3). `advection_scheme` selects first order differences ('Upwind'), second order ENO ('ENO2', Osher and Shu 1991) or fifth order WENO with the weights of Jiang and Peng (2000) ('WENO5') or of Borges et al. (2008) ('WENO5Z', the default). The 'WENO5Z' weights, used for Hamilton–Jacobi equations by Kim, Ri and Han (2025), add the stencil weights $d_k(1 + \tau/(\epsilon + \beta_k))$ with $\tau = |\beta_0 - \beta_2|$ in place of $d_k/(\epsilon + \beta_k)^2$, which leans less on the smoothest stencil near kinks and is less dissipative everywhere. The advection term then costs 8 to 13 percent more without compilation and the same with it, while 'WENO5' needs a grid about 1.45 times finer for the same shape error of the Zalesak disc. Each one sided difference is written as a central difference minus a correction, $u\,\partial_x\phi \approx u\,C - |u|\,\Phi$, so that the backward and forward differences share their arithmetic and only $\Phi$ depends on the sign of $u$. The ghost cells follow the boundary conditions. Mirror boundaries reflect the fields, which is consistent only where the normal velocity vanishes at the boundary, so interfaces should otherwise stay away from mirror boundaries. The automatic time step adds the rate $\sum_k \max|u_k|/h_k$ at the current time. On smooth fields the errors of the schemes decrease at close to first, second and fifth order with the grid spacing, and the error of 'WENO5Z' is about 3 times smaller than that of 'WENO5'.
+
+Example 03 and the tests reproduce the standard advection tests, measured as in Enright et al. (2002) by the change of the area (volume in 3D) and by the shape error $E = L^{-1}\int|H(\phi_\text{exact}) - H(\phi)|\,\mathrm{d}A$, with $L$ the length (area) of the exact interface. The runs use 'RK3' and a Courant number of 0.5. The last column gives the values of Enright et al. for WENO5 with reinitialization after every step.
+
+| Test | Grid | Scheme | Reinitialization | Area change | $E$ | Enright et al. |
+|---|---|---|---|---|---|---|
+| Zalesak disc, one revolution | 100^2 | 'WENO5' | never | -0.9 % | 0.13 | +5.3 %, 0.61 |
+| | 100^2 | 'WENO5Z' | never | -1.0 % | 0.086 | |
+| | 100^2 | 'WENO5' | every 20 steps | +1.7 % | 0.27 | |
+| | 100^2 | 'WENO5' | every step | +0.4 % | 0.87 | |
+| | 200^2 | 'WENO5' | never | -0.02 % | 0.033 | |
+| | 200^2 | 'WENO5Z' | never | +0.02 % | 0.018 | |
+| | 200^2 | 'WENO5' | every 5 steps | -0.3 % | 0.09 | -0.5 %, 0.08 |
+| | 200^2 | 'WENO5' | every step | -0.7 % | 0.25 | |
+| | 400^2 | 'WENO5' | never | +0.02 % | 0.011 | |
+| | 400^2 | 'WENO5Z' | never | 0.00 % | 0.0059 | |
+| | 800^2 | 'WENO5' | never | +0.005 % | 0.0034 | |
+| | 800^2 | 'WENO5Z' | never | +0.001 % | 0.0018 | |
+| Single vortex, T = 8 | 128^2 | 'WENO5' | never | -32 % | 0.024 | -40 % |
+| | 128^2 | 'WENO5Z' | never | -17 % | 0.013 | |
+| | 128^2 | 'WENO5' | every 20 steps | -37 % | 0.028 | |
+| | 128^2 | 'WENO5Z' | every 20 steps | -25 % | 0.019 | |
+| | 256^2 | 'WENO5' | every 20 steps | -5.6 % | 0.0043 | -10 %, 0.008 |
+| | 256^2 | 'WENO5Z' | every 20 steps | -4.1 % | 0.0031 | |
+| 3D deformation, T = 3 | 100^3 | 'WENO5' | never | -35 % | 0.017 | -80 % |
+| | 100^3 | 'WENO5' | every 20 steps | -37 % | 0.019 | |
+| | 200^3 | 'WENO5' | never | -15 % | 0.0074 | |
+| | 200^3 | 'WENO5' | every 20 steps | -10 % | 0.0052 | |
+
+Without reinitialization, the shape error of the Zalesak disc falls by a factor of about 3 per refinement of the grid, and the slot corners are sharp to within about two grid spacings on every grid. 'WENO5Z' roughly halves the shape error at the same cost. Each reinitialization rounds sharp corners a little, so in a rigid motion, where the fields stay signed distance functions, it is best left out or done rarely. In flows that stretch the fields, such as the vortex, an occasional reinitialization keeps the gradients bounded. The losses in the vortex and the deformation tests come from filaments thinner than the grid spacing, which a level set cannot hold. Methods that conserve the area, such as particle level sets (Enright et al. 2002), are not part of pyLSET, since grain volumes are not conserved in grain growth.
+
 ## Interaction Corrections
 
 - **'MBO'** and **'Losasso'** are projections applied by `do_interaction_correction()`. They give the same zero contours.
@@ -179,18 +223,18 @@ With 'Lagrange' and 'Source', `do_interaction_correction()` only reports voids a
 
 ## Immobile Domains and Contact
 
-Domains given with `immobile_ids` in `do_sdf()`, or flagged with `set_domain_mobile()`, keep their level sets unchanged. With `contact_condition='neumann'`, every mobile level set is extended into the immobile domains constant along the normal of the immobile surface before each time step. This is a homogeneous Neumann condition, $\partial\phi/\partial n = 0$ at the immobile surface. Interfaces then meet immobile surfaces at 90 degrees, which is the equilibrium angle when both mobile domains have the same interface energy against the immobile domain. A grain boundary inclined at 59 degrees to an immobile substrate turned to 89 degrees at the contact in a test, against 79 degrees without the condition.
+Domains given with `immobile_ids` in `do_sdf()`, or flagged with `set_domain_mobile()`, keep their level sets unchanged. With `contact_condition='Neumann'`, every mobile level set is extended into the immobile domains constant along the normal of the immobile surface before each time step. This is a homogeneous Neumann condition, $\partial\phi/\partial n = 0$ at the immobile surface. Interfaces then meet immobile surfaces at 90 degrees, which is the equilibrium angle when both mobile domains have the same interface energy against the immobile domain. A grain boundary inclined at 59 degrees to an immobile substrate turned to 89 degrees at the contact in a test, against 79 degrees without the condition.
 
-With `contact_condition='pinned'`, the mobile level sets inside immobile domains are held at fixed values, which is a Dirichlet condition, so the lines where interfaces meet immobile surfaces do not move. This is the boundary condition of the triangular triple junction test of Fausty et al. (2018) and Murgas et al. (2021), and it gives a minimum energy state for any interface energies. The fixed values are taken from the fields when the condition first acts after `set_phi()`. To pin interfaces at chosen positions, continue the mobile domains into the immobile domains with `pinned_labels` in `do_sdf()`, for example
+With `contact_condition='Pinned'`, the mobile level sets inside immobile domains are held at fixed values, which is a Dirichlet condition, so the lines where interfaces meet immobile surfaces do not move. This is the boundary condition of the triangular triple junction test of Fausty et al. (2018) and Murgas et al. (2021), and it gives a minimum energy state for any interface energies. The fixed values are taken from the fields when the condition first acts after `set_phi()`. To pin interfaces at chosen positions, continue the mobile domains into the immobile domains with `pinned_labels` in `do_sdf()`, for example
 
 ```python
 grains = ...                                    # partition of the whole grid into mobile domains
 labels = np.where(wall, 99, grains)             # the wall is an immobile domain
-sim = setup_simulation(..., contact_condition='pinned')
+sim = setup_simulation(..., contact_condition='Pinned')
 sim.set_phi(sim.do_sdf(labels, immobile_ids=[99], pinned_labels=grains))
 ```
 
-The time step leaves the pinned values unchanged, and `do_reinitialization()` and `do_interaction_correction()` restore them. In tests, a curved boundary pinned at two walls relaxed to the straight segment between its ends within 0.06 grid spacings, and a straight boundary inclined to the walls stayed in place, where the 'neumann' condition turned it to 90 degrees.
+The time step leaves the pinned values unchanged, and `do_reinitialization()` and `do_interaction_correction()` restore them. In tests, a curved boundary pinned at two walls relaxed to the straight segment between its ends within 0.06 grid spacings, and a straight boundary inclined to the walls stayed in place, where the 'Neumann' condition turned it to 90 degrees.
 
 ## VTK Output
 
@@ -204,3 +248,11 @@ The time step leaves the pinned values unchanged, and `do_reinitialization()` an
 - **Reinitialization moves the interface slightly.** An explicit time step moves an interface by only about $\Delta t\,\mu\gamma\kappa \approx 0.1\,h^2\kappa$, so even a small shift per reinitialization changes the effective mobility if the fields are reinitialized every step. The 'PDE' method is second order with subcell resolution (du Chéné, Min and Gibou 2008). It moves the zero contour of a circle of radius 16 grid spacings by about $10^{-4}h$ per call. Reinitializing every step then gives a shrinking circle area rate within 2 percent of the exact value, and reinitializing every 20 steps within 0.2 percent.
 - **Interaction correction needs signed distance functions.** The MBO correction gives the correct 120 degree junctions only if all fields are signed distance functions when it is applied (Esedoglu, Ruuth and Tsai 2010).
 - **First order distance methods.** 'FSM' and 'FMM' build the first band next to the interface by linear interpolation, which limits their accuracy near the interface.
+
+- **Cost of the 'PDE' reinitialization.** Each call iterates until the band is covered, 28 pseudo time steps in 2D and 40 in 3D with the default band. The early stop rarely triggers in a running simulation, because the clamped values at the edge of the band are smoothed by the time steps and have to be rebuilt. The iteration works on a copy of the fields with two ghost layers per side, so that neighbor values are views, and keeps the subcell interface distances only at the grid links that the interface crosses. Fields are reinitialized together in groups of at most about 4 million grid points, which needs about 10 grid arrays of transient memory per field in the group. With `use_compile=True`, each iteration runs as one compiled function. For the fields of a Voronoi polycrystal in double precision, one `do_reinitialization()` call took 0.72, 0.26 and 0.07 seconds before these changes, after them and with compilation (2D, 512 x 512, 13 fields, GPU), and 25, 9.0 and 3.0 seconds (3D, 128^3, 37 fields, GPU). The first compiled call takes 10 to 40 seconds to compile, and a C++ compiler is needed on a CPU. Every grid shape, grid spacing and advection scheme gets its own compiled version, so pyLSET raises the limit of torch on the number of versions of a function from 8 to 64. Beyond the limit torch would run the function uncompiled without notice.
+
+- **Cost and memory of a time step.** The curvature term is evaluated from one copy of the fields padded by one ghost layer, so that the neighbor values, including the diagonal ones of the mixed derivatives, are views. It is computed in slabs of about 260 000 grid points along the first axis, and the Runge–Kutta stages are formed in place. A time step then needs about 4 grid arrays of temporary memory per field in a batch in 3D and 5 in 2D, and `field_batch_size='Auto'` keeps batches to about half a million grid points. The slabs also made a step 25 to 30 percent faster on a GPU (128^3 and 256^3) and 25 percent faster on a CPU (96^3) than without them, when the term needed 11 grid arrays in 3D and 9 in 2D. With `use_compile=True`, the curvature term is a compiled function that needs about 2 grid arrays per field. For a 3D polycrystal at 128^3 with 37 fields on a GPU in double precision, a time step took 0.49 seconds with 144 grid arrays of temporary memory before these changes, 0.39 seconds with 11 arrays after them, and 0.075 seconds with 3 arrays with compilation.
+- **Cost and memory of the advection term.** The term is evaluated from one copy of the fields padded by the ghost width of the scheme (1, 2 or 3 layers). Without compilation it is computed one axis at a time in slabs along another axis, with in place operations. With `use_compile=True` it is one compiled function. Both need about 2 grid arrays of temporary memory per field in a batch. On a GPU at 256^3, 'WENO5' took about 2.5 times as long as the curvature term without compilation and about as long with it.
+- **Cost and memory of the property update.** The neighbor identification treats one field at a time, so its memory grows with the number of interface points and not with the number of fields, and it samples the domain map on the device. The nearest interface points are found by jump flooding with steps $2^m, \ldots, 2, 1$ taken along one axis at a time, followed by one pass over all neighbors at distance one. Periodic axes wrap exactly. Against the exact transform, the chosen point was farther away than the nearest one at 0.2 percent of the points or fewer, by at most 0.3 grid spacings. Most remaining differences to the CPU result are ties between points at the same distance. For a 3D polycrystal at 256^3 with 40 fields in single precision on a GPU, `do_property_update()` with energy, mobility and stored energy took 5.6 seconds and 1.1 GB of device memory on top of the fields, against 18.8 seconds and 6.1 GB before these changes.
+- **Interface functions.** An energy or mobility function that never reads its normal argument (checked in its bytecode) is evaluated once for each pair of domains and not at every point near an interface, which matters for functions of the misorientation.
+

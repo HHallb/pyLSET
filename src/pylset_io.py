@@ -7,6 +7,7 @@ import torch
 import os
 import json
 import time
+from scipy import ndimage as ndi
 from typing import Union, List, Dict, Any, Optional
 from pylset_pre import setup_pre
 
@@ -108,6 +109,45 @@ class setup_io(setup_pre):
 
 # =====================================================================================
 
+    def _get_domain_near(self, pos: np.ndarray, field: int, domain_map: Optional[np.ndarray],
+                         field_of_point: Optional[np.ndarray]) -> np.ndarray:
+        """
+        ID of a domain of `field` next to each position (in grid index units).
+
+        The grid points of the cell containing each position are searched first,
+        then the points within two cells. Positions without a domain of the field
+        there take the domain of the field nearest to them. Returns -1 where the
+        domain map is not available or the field holds no domain.
+        """
+        out = np.full(len(pos), -1, dtype=np.int64)
+        if domain_map is None or field_of_point is None or len(pos) == 0:
+            return out
+        n = np.array(self._ndiv)
+        periodic = np.array(self.get_periodic())
+        base = np.floor(pos).astype(np.int64)
+        todo = np.ones(len(pos), dtype=bool)
+        for reach in (range(0, 2), range(-1, 3)):
+            for off in np.array(np.meshgrid(*[list(reach)] * self._ndim, indexing='ij')).reshape(self._ndim, -1).T:
+                if not todo.any():
+                    return out
+                q = base[todo] + off
+                q = np.where(periodic, np.mod(q, n), np.clip(q, 0, n - 1))
+                q = tuple(q.T)
+                hit = field_of_point[q] == field
+                rows = np.flatnonzero(todo)[hit]
+                out[rows] = domain_map[q][hit]
+                todo[rows] = False
+        if todo.any():
+            in_field = field_of_point == field
+            if in_field.any():
+                _, nearest = ndi.distance_transform_edt(~in_field, return_indices=True)
+                q = tuple(np.clip(np.round(pos[todo]).astype(np.int64), 0, n - 1).T)
+                src = tuple(nearest[(slice(None),) + q])
+                out[todo] = domain_map[src]
+        return out
+
+# =====================================================================================
+
     def write_vtk_interfaces(self, filename: str, phi: Optional[np.ndarray] = None) -> None:
         """
         Save the interfaces (zero contours of the level set fields) to a VTK PolyData file (.vtp).
@@ -133,7 +173,6 @@ class setup_io(setup_pre):
         """
         import vtk
         from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
-        from scipy import ndimage as ndi
         from skimage import measure
 
         if self._verbose:
@@ -149,22 +188,15 @@ class setup_io(setup_pre):
 
         points, cells_2d, cells_3d, field_ids, domain_ids = [], [], [], [], []
         n_points = 0
+        field_of_point = None
+        if domain_map is not None and self._domain_field is not None:
+            fod = np.full(int(self._domain_ids.max()) + 2, -1, dtype=np.int64)
+            fod[self._domain_ids] = self._domain_field
+            field_of_point = fod[domain_map]                    # -1 in voids (index -1 is the extra entry)
         for k in range(phi.shape[0]):
             f = np.pad(phi[k], pads, mode='wrap')
             if f.max() <= 0 or f.min() >= 0:
                 continue
-            # Grid index of the nearest point of this field's domains, for the domain ID
-            nearest = None
-            if domain_map is not None and self._domain_field is not None:
-                in_field = np.isin(domain_map, self._domain_ids[self._domain_field == k])
-                if in_field.any():
-                    _, nearest = ndi.distance_transform_edt(~in_field, return_indices=True)
-            def lookup(xyz_index):
-                if nearest is None:
-                    return -1
-                idx = tuple(np.clip(np.round(xyz_index).astype(int), 0, np.array(self._ndiv) - 1))
-                src = tuple(nearest[(slice(None),) + idx])
-                return int(domain_map[src])
             if self._ndim == 2:
                 for c in measure.find_contours(f, 0.0):
                     if c.shape[0] < 2:
@@ -175,7 +207,7 @@ class setup_io(setup_pre):
                     cells_2d.append(np.arange(n_points, n_points + len(xy)))
                     n_points += len(xy)
                     field_ids.append(k)
-                    domain_ids.append(lookup(idx[len(idx) // 2]))
+                    domain_ids.append(int(self._get_domain_near(idx[len(idx) // 2][None], k, domain_map, field_of_point)[0]))
             else:
                 verts, faces, _, _ = measure.marching_cubes(f, level=0.0)
                 idx = verts - offset
@@ -183,9 +215,11 @@ class setup_io(setup_pre):
                 points.append(xyz)
                 cells_3d.append(faces + n_points)
                 n_points += len(xyz)
-                centroids = idx[faces].mean(axis=1)
-                field_ids.extend([k] * len(faces))
-                domain_ids.extend(lookup(c) for c in centroids)
+                field_ids.append(np.full(len(faces), k, dtype=np.int32))
+                domain_ids.append(self._get_domain_near(idx[faces].mean(axis=1), k, domain_map, field_of_point))
+        if self._ndim == 3:
+            field_ids = np.concatenate(field_ids) if field_ids else np.zeros(0, dtype=np.int32)
+            domain_ids = np.concatenate(domain_ids) if domain_ids else np.zeros(0, dtype=np.int64)
 
         poly = vtk.vtkPolyData()
         vtk_points = vtk.vtkPoints()
@@ -263,8 +297,10 @@ class setup_io(setup_pre):
                 return int(v)
             if isinstance(v, (np.floating,)):
                 return float(v)
-            if isinstance(v, np.ndarray):
-                return v.tolist()
+            if isinstance(v, (np.ndarray, torch.Tensor)):
+                if (v.size if isinstance(v, np.ndarray) else v.numel()) > 64:
+                    return f'array of shape {tuple(v.shape)}'
+                return np.asarray(v.cpu() if isinstance(v, torch.Tensor) else v).tolist()
             if isinstance(v, (list, tuple)):
                 return [convert(x) for x in v]
             if isinstance(v, (str, int, float, bool)) or v is None:

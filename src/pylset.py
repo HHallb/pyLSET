@@ -6,12 +6,79 @@ import numpy as np
 import torch
 import time
 import os
+import itertools
 from scipy import ndimage as ndi
 from scipy import sparse
-from typing import Union, List, Optional, Dict, Any, Sequence, Callable
+from typing import Union, List, Optional, Dict, Any, Sequence, Callable, Tuple
 from pylset_io import setup_io
+from pylset_base import _compile
 
 __version__ = '0.0.1'
+
+_COMPILED_REINIT_UPDATE = None
+
+
+def _reads_argument(fn: Callable, position: int) -> bool:
+    """
+    Whether a function may read its positional argument `position`.
+
+    The bytecode of plain functions, lambdas and bound methods is searched
+    for any use of the argument name. Anything else, and functions that use
+    `*args`, `**kwargs`, `locals()`, `eval()` or capture the argument in an
+    inner function, are assumed to read it.
+    """
+    import dis
+    import types
+    if isinstance(fn, types.MethodType):
+        fn, position = fn.__func__, position + 1
+    code = getattr(fn, '__code__', None)
+    if code is None or code.co_flags & 0x0C:              # CO_VARARGS, CO_VARKEYWORDS
+        return True
+    if position >= code.co_argcount or code.co_varnames[position] in code.co_cellvars:
+        return True
+    if {'locals', 'vars', 'eval', 'exec'} & set(code.co_names):
+        return True
+    name = code.co_varnames[position]
+    for ins in dis.get_instructions(code):
+        val = ins.argval
+        if val == name or (isinstance(val, tuple) and name in val):
+            return True
+    return False
+
+
+def _reinit_update_dense(buf, coef, tps, tms, hs, nd: int, lead: int):
+    """
+    One pseudo time step update of the PDE reinitialization in a form suited for
+    torch.compile, with the subcell fractions as dense fields (infinite where the
+    interface does not cross the link). See setup_simulation._reinit_pde().
+    """
+    n = [buf.shape[lead + b] - 4 for b in range(nd)]
+    pos = coef > 0
+    acc = torch.zeros_like(coef)
+    for a in range(nd):
+        d = lead + a
+        sl = [slice(None)] * lead + [slice(2, 2 + v) for v in n]
+
+        def view(start, length):
+            s_ = list(sl)
+            s_[d] = slice(start, start + length)
+            return buf[tuple(s_)]
+        c, p, m = view(2, n[a]), view(3, n[a]), view(1, n[a])
+        d2 = view(2, n[a] + 2) - 2.0 * view(1, n[a] + 2) + view(0, n[a] + 2)
+        d2a, d2b = d2.narrow(d, 0, n[a] + 1), d2.narrow(d, 1, n[a] + 1)
+        lim = torch.where(d2a * d2b > 0, torch.where(torch.abs(d2a) < torch.abs(d2b), d2a, d2b), torch.zeros_like(d2a))
+        c_p, c_m = lim.narrow(d, 1, n[a]), lim.narrow(d, 0, n[a])
+        h = hs[a]
+        tp, tm = tps[a], tms[a]
+        cp_, cm_ = torch.isfinite(tp), torch.isfinite(tm)
+        tpf = torch.where(cp_, tp, torch.ones_like(tp))
+        tmf = torch.where(cm_, tm, torch.ones_like(tm))
+        dp = torch.where(cp_, -c / (tpf * h) - tpf * c_p / (2.0 * h), (p - c) / h - c_p / (2.0 * h))
+        dm = torch.where(cm_, c / (tmf * h) + tmf * c_m / (2.0 * h), (c - m) / h + c_m / (2.0 * h))
+        acc = acc + torch.where(pos, torch.maximum(torch.clamp(dm, min=0.0) ** 2, torch.clamp(dp, max=0.0) ** 2),
+                                torch.maximum(torch.clamp(dm, max=0.0) ** 2, torch.clamp(dp, min=0.0) ** 2))
+    return coef * (torch.sqrt(acc) - 1.0)
+
 
 class setup_simulation(setup_io):
     """
@@ -43,24 +110,27 @@ class setup_simulation(setup_io):
         'bc_z':                  'Periodic',
         'interface_mobility':    1.0,
         'interface_energy':      1.0,
-        'curvature_form':        'full',
-        'update_scheme':         'rk2',
+        'curvature_form':        'Full',
+        'update_scheme':         'RK2',
         'sdf_method':            'EDT',
         'reinit_method':         'PDE',
         'reinit_iterations':     None,
+        'use_compile':           False,
         'band_width':            6.0,
         'correction_method':     'MBO',
         'use_coloring':          False,
         'coloring_separation':   2,
-        'field_batch_size':      8,
-        'contact_condition':     'neumann',
-        'anisotropy_form':       'heterogeneous',
+        'field_batch_size':      'Auto',
+        'contact_condition':     'Neumann',
+        'anisotropy_form':       'Heterogeneous',
         'property_smoothing':    2,
         'source_strength':       1.0,
         'junction_weighting':    True,
         'junction_width':        None,
         'stored_energy':         None,
-        'device_type':           'gpu',
+        'velocity_field':        None,
+        'advection_scheme':      'WENO5Z',
+        'device_type':           'GPU',
         'device_number':         0,
         'dtype_cpu':             np.double,
         'dtype_gpu':             torch.float64,
@@ -93,7 +163,7 @@ class setup_simulation(setup_io):
 
         Examples
         --------
-        >>> sim = setup_simulation([64.0, 64.0], [128, 128], device_type='cpu')
+        >>> sim = setup_simulation([64.0, 64.0], [128, 128], device_type='CPU')
         >>> sim = setup_simulation([1.0, 1.0, 1.0], [96, 96, 96], config={'bc_z': 'Mirror'})
         """
 
@@ -123,13 +193,14 @@ class setup_simulation(setup_io):
         self.set_update_scheme(cfg['update_scheme'])
         self.set_reinit_method(cfg['reinit_method'])
         self._reinit_iterations = cfg['reinit_iterations']
+        self._use_compile       = bool(cfg['use_compile'])
         self.set_field_batch_size(cfg['field_batch_size'])
         self.set_contact_condition(cfg['contact_condition'])
         self.set_correction_method(cfg['correction_method'])
         self._mobility_fn         = None # Callable giving the mobility of an interface
         self._energy_fn           = None # Callable giving the energy of an interface
-        self._stiffness_d         = None # Interface stiffness field (2D, 'stiffness' form)
-        self._energy_grad_d       = None # Gradient of the energy field ('gradient' form)
+        self._stiffness_d         = None # Interface stiffness field (2D, 'Stiffness' form)
+        self._energy_grad_d       = None # Gradient of the energy field ('Gradient' form)
         self._properties_valid    = True
         self._domain_orientations = None
         self._source_weights      = None # Per domain weights of the source term correction
@@ -146,6 +217,13 @@ class setup_simulation(setup_io):
         self.set_interface_mobility(cfg['interface_mobility'])
         self.set_interface_energy(cfg['interface_energy'])
         self.set_stored_energy(cfg['stored_energy'])
+        self._velocity_static     = None # Prescribed velocity components, numbers or tensors
+        self._velocity_fn         = None # Callable giving the velocity at a time
+        self._velocity_cache      = {}   # Velocity of a callable at recent times
+        self._velocity_cache_size = 1
+        self._coords_d            = None # Cell center coordinates on the device, broadcastable
+        self.set_advection_scheme(cfg['advection_scheme'])
+        self.set_velocity_field(cfg['velocity_field'])
 
         # State variables
         # ===============
@@ -187,8 +265,18 @@ class setup_simulation(setup_io):
         -------
         dtime : float
             The set time step, or the automatic time step if none is set.
+
+        Raises
+        ------
+        ValueError
+            If no time step is set and nothing limits the automatic one.
         """
-        return self._dtime if self._dtime is not None else self.get_stable_dtime()
+        if self._dtime is not None:
+            return self._dtime
+        dt = self.get_stable_dtime()
+        if not np.isfinite(dt):
+            raise ValueError("No stability limit (zero mobility and no velocity), set dtime")
+        return dt
 
 # =====================================================================================
 
@@ -231,7 +319,9 @@ class setup_simulation(setup_io):
             arrays of length n) with unit normals `normal` (array of shape
             (n, ndim), pointing from `domain_a` into `domain_b`). The function
             must be symmetric, `f(a, b, n) = f(b, a, -n)`. With a function, the
-            mobility field is evaluated by `do_property_update()`.
+            mobility field is evaluated by `do_property_update()`. A constant
+            mobility of zero turns off the curvature motion, for example for
+            pure advection by `set_velocity_field()`.
         """
         if callable(interface_mobility):
             self._mobility_fn = interface_mobility
@@ -324,6 +414,140 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
+    def set_velocity_field(self, velocity: Union[None, Sequence, Callable]) -> None:
+        """
+        Prescribe a velocity field that advects the mobile level set fields.
+
+        The fields then follow `phi_t + u . grad phi = R`, where `R` holds the
+        curvature, stored energy and correction terms. The advection term is
+        discretized with the scheme set by `set_advection_scheme()`. All mobile
+        fields are advected by the same velocity, immobile fields are not. With
+        'Mirror' boundaries the ghost cells are even reflections, which is
+        consistent only where the normal velocity vanishes at the boundary, so
+        interfaces should then stay away from boundaries with inflow or outflow.
+
+        Parameters
+        ----------
+        velocity : None, sequence or callable
+            None removes the velocity field. A sequence holds one component per
+            axis, each a number or an array (or tensor) broadcastable to `ndiv`.
+            A callable is called as `velocity(x, y, t)` in 2D or
+            `velocity(x, y, z, t)` in 3D with the cell center coordinates as
+            torch tensors on the device, shaped to broadcast against each other,
+            and the time `t`. It returns one component per axis in the same
+            forms as a sequence. Using torch functions keeps the evaluation on
+            the device. It is evaluated at the stage times of the update scheme.
+
+        Raises
+        ------
+        ValueError
+            If the number of components or their shapes do not fit the grid.
+
+        Examples
+        --------
+        >>> sim.set_velocity_field([1.0, 0.0])                                   # uniform translation
+        >>> sim.set_velocity_field(lambda x, y, t: [-(y - 50.0), x - 50.0])      # rigid rotation
+        """
+        self._velocity_static = None
+        self._velocity_fn = None
+        self._velocity_cache = {}
+        if velocity is None:
+            return
+        if callable(velocity):
+            self._velocity_fn = velocity
+            return
+        self._velocity_static = self._get_velocity_components(velocity)
+
+    def get_velocity(self, time: Optional[float] = None) -> Optional[List[Union[float, torch.Tensor]]]:
+        """
+        Get the prescribed velocity at a time.
+
+        Parameters
+        ----------
+        time : float, optional
+            Time at which a time dependent velocity is evaluated. Defaults to the
+            current simulation time.
+
+        Returns
+        -------
+        velocity : list or None
+            One component per axis, each a number or a tensor broadcastable to
+            `ndiv`, or None if no velocity field is set.
+        """
+        if self._velocity_static is not None:
+            return self._velocity_static
+        if self._velocity_fn is None:
+            return None
+        t = float(self._time if time is None else time)
+        if t not in self._velocity_cache:
+            while len(self._velocity_cache) >= self._velocity_cache_size:
+                self._velocity_cache.pop(next(iter(self._velocity_cache)))
+            if self._coords_d is None:
+                self._coords_d = [self.to_device(self.get_coordinates(a)).reshape(
+                    [-1 if b == a else 1 for b in range(self._ndim)]) for a in range(self._ndim)]
+            self._velocity_cache[t] = self._get_velocity_components(self._velocity_fn(*self._coords_d, t))
+        return self._velocity_cache[t]
+
+    def _get_velocity_components(self, velocity: Sequence) -> List[Union[float, torch.Tensor]]:
+        """
+        Check velocity components and move arrays to the device.
+        """
+        comps = list(velocity)
+        if len(comps) != self._ndim:
+            raise ValueError(f"The velocity needs {self._ndim} components, got {len(comps)}")
+        out = []
+        for a, u in enumerate(comps):
+            if isinstance(u, (int, float, np.integer, np.floating)) or (np.ndim(u) == 0 and not isinstance(u, torch.Tensor)):
+                out.append(float(u))
+                continue
+            if isinstance(u, torch.Tensor) and u.dim() == 0:
+                out.append(float(u))
+                continue
+            t = u.to(device=self._device, dtype=self._dtype_gpu) if isinstance(u, torch.Tensor) else self.to_device(np.asarray(u))
+            try:
+                shape = torch.broadcast_shapes(tuple(t.shape), tuple(int(n) for n in self._ndiv))
+            except RuntimeError:
+                shape = None
+            if shape != tuple(int(n) for n in self._ndiv):
+                raise ValueError(f"Velocity component {a} with shape {tuple(t.shape)} does not broadcast to {tuple(self._ndiv)}")
+            out.append(t.reshape((1,) * (self._ndim - t.dim()) + tuple(t.shape)))
+        return out
+
+    def set_advection_scheme(self, advection_scheme: str) -> None:
+        """
+        Set the discretization of the advection term of a prescribed velocity field.
+
+        Parameters
+        ----------
+        advection_scheme : str
+            'Upwind' (first order), 'ENO2' (second order ENO, Osher and Shu 1991),
+            'WENO5' (fifth order WENO, Jiang and Peng 2000) or 'WENO5Z' (fifth
+            order WENO with the weights of Borges et al. 2008, which are less
+            dissipative near kinks of the level sets, the default). Case is ignored.
+
+        Raises
+        ------
+        ValueError
+            If the scheme is not recognized.
+        """
+        sch = {'upwind': 'Upwind', 'eno2': 'ENO2', 'weno5': 'WENO5', 'weno5z': 'WENO5Z'}.get(str(advection_scheme).lower())
+        if sch is None:
+            raise ValueError("advection_scheme must be 'Upwind', 'ENO2', 'WENO5' or 'WENO5Z'")
+        self._advection_scheme = sch
+
+    def get_advection_scheme(self) -> str:
+        """
+        Get the discretization of the advection term.
+
+        Returns
+        -------
+        advection_scheme : str
+            'Upwind', 'ENO2', 'WENO5' or 'WENO5Z'.
+        """
+        return self._advection_scheme
+
+# =====================================================================================
+
     def get_stored_energy(self) -> Optional[Dict[int, float]]:
         """
         Get the stored energy of every domain.
@@ -347,14 +571,16 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def _get_stored_energy_maps(self, nb: Dict[str, np.ndarray]) -> Dict[str, Any]:
+    def _get_stored_energy_maps(self, nb: Dict[str, np.ndarray], nearest: torch.Tensor,
+                                dm: np.ndarray) -> Dict[str, Any]:
         """
         Grid maps for the stored energy driving force.
 
         At interface points the energy difference `D = E_b - E_a` between the
         domain across the interface (b) and the domain at the point (a) is
         evaluated, together with the field of b. Both are extended to the grid
-        by nearest interface point. The field that owns a point then moves with
+        by nearest interface point, with `nearest` from
+        `_get_nearest_map()`. `dm` is the domain map. The field that owns a point then moves with
         `mu D`, the field across the interface with `-mu D`, and any other
         field with `mu (E_map - E_k)`, where E_map is the stored energy of the
         domain at the point and E_k that of the field (if it holds one domain).
@@ -367,16 +593,18 @@ class setup_simulation(setup_io):
                 lut[d] = e
         field_of = np.full(n_lut, -1, dtype=np.int64)
         field_of[ids] = self._domain_field
-        dm = self.get_domain_map()
         idx, a, b = nb['index'], nb['domain_a'], nb['domain_b']
-        inds = self._get_nearest_index(idx)
         mobile_b = self._field_mobile[np.clip(field_of[b], 0, None)] & (field_of[b] >= 0)
         d_pts = np.where(mobile_b, lut[b] - lut[a], 0.0)
-        d_grid = d_pts[inds]
-        f_nb = field_of[b][inds]
-        e_map = np.where(dm >= 0, lut[dm], lut[a][inds])
-        f_own = field_of[dm]
-        immobile = (f_own >= 0) & ~self._field_mobile[np.clip(f_own, 0, None)]
+        dev = self._device
+        dmi = torch.as_tensor(dm, device=dev).long().remainder_(n_lut)   # -1 becomes the last entry
+        own = dmi < n_lut - 1
+        lut_d = self.to_device(lut)
+        e_map = torch.where(own, lut_d[dmi], self.to_device(lut[a])[nearest])
+        f_own = torch.as_tensor(field_of.astype(np.int32), device=dev)[dmi]
+        del dmi
+        mobile_d = torch.as_tensor(self._field_mobile, device=dev)
+        immobile = (f_own >= 0) & ~mobile_d[f_own.clamp(min=0).long()]
         e_field = np.full(self._field_mobile.size, np.nan)
         for k in range(e_field.size):
             members = ids[self._domain_field == k]
@@ -385,11 +613,9 @@ class setup_simulation(setup_io):
         mg = self._interface_mobility
         mob_max = float(torch.max(mg)) if isinstance(mg, torch.Tensor) else float(mg)
         vmax = mob_max * float(np.max(np.abs(d_pts))) if idx.size else 0.0
-        return {'D': self.to_device(d_grid), 'e_map': self.to_device(e_map),
-                'f_own': torch.as_tensor(f_own, device=self._device),
-                'f_nb': torch.as_tensor(f_nb, device=self._device),
-                'immobile': torch.as_tensor(immobile, device=self._device),
-                'e_field': e_field, 'vmax': vmax}
+        return {'D': self.to_device(d_pts)[nearest], 'e_map': e_map, 'f_own': f_own,
+                'f_nb': torch.as_tensor(field_of[b].astype(np.int32), device=dev)[nearest],
+                'immobile': immobile, 'e_field': e_field, 'vmax': vmax}
 
 # =====================================================================================
 
@@ -415,22 +641,22 @@ class setup_simulation(setup_io):
         Parameters
         ----------
         anisotropy_form : str
-            'heterogeneous' multiplies the curvature term by the local product of
-            mobility and energy. 'gradient' adds the term `-mu grad(gamma).grad(phi)`
+            'Heterogeneous' multiplies the curvature term by the local product of
+            mobility and energy. 'Gradient' adds the term `-mu grad(gamma).grad(phi)`
             (the 'HetGrad' form of Fausty et al. 2018), which acts where the
             energy varies, that is near junctions. Neither reproduces the
             junction angles of unequal energies on its own, use the 'Source'
             correction with junction weights for that (see
-            `get_junction_weights()`). 'stiffness' (2D only) replaces the energy
+            `get_junction_weights()`). 'Stiffness' (2D only) replaces the energy
             by the interface stiffness `gamma + d2gamma/dtheta2`, where theta is
             the inclination angle, which accounts for the torque from
-            inclination dependent energies (Herring 1951).
+            inclination dependent energies (Herring 1951). The case is ignored.
         """
-        af = str(anisotropy_form).lower()
-        if af not in ('heterogeneous', 'gradient', 'stiffness'):
-            raise ValueError("anisotropy_form must be 'heterogeneous', 'gradient' or 'stiffness'")
-        if af == 'stiffness' and self._ndim != 2:
-            raise ValueError("The 'stiffness' form is only available in 2D so far")
+        af = {'heterogeneous': 'Heterogeneous', 'gradient': 'Gradient', 'stiffness': 'Stiffness'}.get(str(anisotropy_form).lower())
+        if af is None:
+            raise ValueError("anisotropy_form must be 'Heterogeneous', 'Gradient' or 'Stiffness'")
+        if af == 'Stiffness' and self._ndim != 2:
+            raise ValueError("The 'Stiffness' form is only available in 2D so far")
         self._anisotropy_form = af
         self._properties_valid = False if (getattr(self, '_energy_fn', None) is not None) else getattr(self, '_properties_valid', True)
 
@@ -485,7 +711,7 @@ class setup_simulation(setup_io):
         Validate a scalar or field property and move fields to the device.
         """
         if np.isscalar(value):
-            if value <= 0:
+            if value < 0 or (value == 0 and name != 'interface_mobility'):
                 raise ValueError(f"{name} must be positive, got {value}")
             return float(value)
         value = np.asarray(value)
@@ -501,7 +727,7 @@ class setup_simulation(setup_io):
         """
         Coefficient of the curvature term, mobility times energy (or stiffness).
         """
-        if self._anisotropy_form == 'stiffness' and self._stiffness_d is not None:
+        if self._anisotropy_form == 'Stiffness' and self._stiffness_d is not None:
             return self._interface_mobility * self._stiffness_d
         return self._interface_mobility * self._interface_energy
 
@@ -514,13 +740,13 @@ class setup_simulation(setup_io):
         Parameters
         ----------
         curvature_form : str
-            'laplacian' uses `mu gamma lap(phi)`, valid while `phi` is a signed
-            distance function (Bernacki et al. 2011). 'full' uses
-            `mu gamma |grad phi| div(grad phi/|grad phi|)`.
+            'Laplacian' uses `mu gamma lap(phi)`, valid while `phi` is a signed
+            distance function (Bernacki et al. 2011). 'Full' uses
+            `mu gamma |grad phi| div(grad phi/|grad phi|)`. The case is ignored.
         """
-        cf = str(curvature_form).lower()
-        if cf not in ('laplacian', 'full'):
-            raise ValueError("curvature_form must be 'laplacian' or 'full'")
+        cf = {'laplacian': 'Laplacian', 'full': 'Full'}.get(str(curvature_form).lower())
+        if cf is None:
+            raise ValueError("curvature_form must be 'Laplacian' or 'Full'")
         self._curvature_form = cf
 
 # =====================================================================================
@@ -532,12 +758,12 @@ class setup_simulation(setup_io):
         Parameters
         ----------
         update_scheme : str
-            'euler' (forward Euler), 'rk2' or 'rk3' (strong stability preserving
-            Runge–Kutta schemes of Shu and Osher 1988).
+            'Euler' (forward Euler), 'RK2' or 'RK3' (strong stability preserving
+            Runge–Kutta schemes of Shu and Osher 1988). The case is ignored.
         """
-        us = str(update_scheme).lower()
-        if us not in ('euler', 'rk2', 'rk3'):
-            raise ValueError("update_scheme must be 'euler', 'rk2' or 'rk3'")
+        us = {'euler': 'Euler', 'rk2': 'RK2', 'rk3': 'RK3'}.get(str(update_scheme).lower())
+        if us is None:
+            raise ValueError("update_scheme must be 'Euler', 'RK2' or 'RK3'")
         self._update_scheme = us
 
 # =====================================================================================
@@ -549,7 +775,7 @@ class setup_simulation(setup_io):
         Returns
         -------
         update_scheme : str
-            'euler', 'rk2' or 'rk3'.
+            'Euler', 'RK2' or 'RK3'.
         """
         return self._update_scheme
 
@@ -591,27 +817,36 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def set_field_batch_size(self, field_batch_size: Optional[int]) -> None:
+    def set_field_batch_size(self, field_batch_size: Union[int, str, None]) -> None:
         """
         Set the number of level set fields processed together.
 
         `do_step_update()` evaluates the right hand side for this many fields at
         a time, which limits the temporary memory to a multiple of the batch
-        size rather than of the total number of fields. Smaller batches use less
-        memory, larger batches run faster on GPUs with enough memory.
+        size rather than of the total number of fields. The time step needs
+        about 11 grid arrays of temporary memory per field in a batch in 3D
+        (9 in 2D). Larger batches mainly reduce the number of kernel launches,
+        which matters only for small grids.
 
         Parameters
         ----------
-        field_batch_size : int or None
-            Number of fields per batch. None processes all fields at once.
+        field_batch_size : int, 'Auto' or None
+            Number of fields per batch. 'Auto' takes as many fields as fit in
+            about half a million grid points (at least one), and None processes
+            all fields at once.
 
         Raises
         ------
         ValueError
             If the batch size is not positive.
         """
+        if isinstance(field_batch_size, str):
+            if field_batch_size.lower() != 'auto':
+                raise ValueError(f"field_batch_size must be a positive integer, 'Auto' or None, got {field_batch_size}")
+            self._field_batch_size = 'Auto'
+            return
         if field_batch_size is not None and int(field_batch_size) < 1:
-            raise ValueError(f"field_batch_size must be a positive integer or None, got {field_batch_size}")
+            raise ValueError(f"field_batch_size must be a positive integer, 'Auto' or None, got {field_batch_size}")
         self._field_batch_size = None if field_batch_size is None else int(field_batch_size)
 
 # =====================================================================================
@@ -622,8 +857,9 @@ class setup_simulation(setup_io):
 
         Returns
         -------
-        field_batch_size : int or None
-            Number of fields per batch, None if all fields are processed at once.
+        field_batch_size : int, 'Auto' or None
+            Number of fields per batch, 'Auto' if it follows from the grid size,
+            None if all fields are processed at once.
         """
         return self._field_batch_size
 
@@ -635,7 +871,12 @@ class setup_simulation(setup_io):
         """
         if indices.size == 0:
             return []
-        b = indices.size if self._field_batch_size is None else self._field_batch_size
+        if self._field_batch_size is None:
+            b = indices.size
+        elif self._field_batch_size == 'Auto':
+            b = max(1, (1 << 19) // int(np.prod(self._ndiv)))
+        else:
+            b = self._field_batch_size
         return [indices[i:i + b] for i in range(0, indices.size, b)]
 
 # =====================================================================================
@@ -647,22 +888,23 @@ class setup_simulation(setup_io):
         Parameters
         ----------
         contact_condition : str
-            'neumann' extends every mobile level set into the immobile domains,
+            'Neumann' extends every mobile level set into the immobile domains,
             constant along the normal of the immobile surface, which is a
             homogeneous Neumann condition (zero normal derivative). Interfaces
             then meet immobile surfaces at 90 degrees, which is the equilibrium
             angle when both mobile domains have the same interface energy against
-            the immobile domain. 'pinned' holds the mobile level sets inside the
+            the immobile domain. 'Pinned' holds the mobile level sets inside the
             immobile domains at fixed values (a Dirichlet condition), so the lines
             where interfaces meet immobile surfaces stay in place. The fixed values
             are those of the fields inside the immobile domains when the condition
             first acts after `set_phi()`. To pin interfaces at chosen positions,
             continue the mobile domains into the immobile domains with the
-            `pinned_labels` argument of `do_sdf()`. 'none' applies no condition.
+            `pinned_labels` argument of `do_sdf()`. 'None' applies no condition.
+            The case is ignored.
         """
-        cc = str(contact_condition).lower()
-        if cc not in ('neumann', 'pinned', 'none'):
-            raise ValueError("contact_condition must be 'neumann', 'pinned' or 'none'")
+        cc = {'neumann': 'Neumann', 'pinned': 'Pinned', 'none': 'None'}.get(str(contact_condition).lower())
+        if cc is None:
+            raise ValueError("contact_condition must be 'Neumann', 'Pinned' or 'None'")
         self._contact_condition = cc
         self._pinned_values = None
 
@@ -708,7 +950,7 @@ class setup_simulation(setup_io):
         Reset mobile level sets inside immobile regions to their pinned values (in
         place), for the fields in `batch` of the tensor `u` or for all mobile fields.
         """
-        if self._contact_condition != 'pinned':
+        if self._contact_condition != 'Pinned':
             return
         pv = self._get_pinned_values()
         if pv is None:
@@ -729,16 +971,16 @@ class setup_simulation(setup_io):
         """
         Apply the contact condition to mobile level sets in immobile regions (in place).
 
-        With 'neumann', the fields are extended constant along the normal of the
+        With 'Neumann', the fields are extended constant along the normal of the
         immobile surface. The extension equation `q_tau + n . grad q = 0`, with
         `n` pointing into the immobile region, is solved by upwind differences in
-        a layer a few grid spacings deep. With 'pinned', the fields are reset to
+        a layer a few grid spacings deep. With 'Pinned', the fields are reset to
         their pinned values.
         """
-        if self._contact_condition == 'pinned':
+        if self._contact_condition == 'Pinned':
             self._apply_pinning(u, batch)
             return
-        if self._contact_condition != 'neumann':
+        if self._contact_condition != 'Neumann':
             return
         mask, normal_in = self._get_contact_cache()
         if mask is None:
@@ -883,19 +1125,27 @@ class setup_simulation(setup_io):
         `dt (sum_k 2 mu gamma / h_k^2) <= 1` (Osher and Fedkiw 2003, eq. 4.7), is
         multiplied by the safety factor `cfl`. With stored energy, the rate
         `max |mu (E_b - E_a)| / h` of the upwind normal motion (eq. 6.2 of the
-        same book) is added.
+        same book) is added, and with a velocity field the rate
+        `sum_k max |u_k| / h_k` of the advection (eq. 3.10 of the same book),
+        evaluated at the current time.
 
         Returns
         -------
         dtime : float
-            Automatic time step.
+            Automatic time step, infinite if nothing limits it (zero
+            mobility and zero velocity).
         """
         mg = self._get_reduced_mobility()
         mg_max = float(torch.max(mg)) if isinstance(mg, torch.Tensor) else float(mg)
         rate = sum(2.0 * mg_max / h ** 2 for h in self._ddiv)
         if self._stored_maps is not None:
             rate += self._stored_maps['vmax'] / float(np.min(self._ddiv))
-        return self._cfl / rate
+        velocity = self.get_velocity()
+        if velocity is not None:
+            for u, h in zip(velocity, self._ddiv):
+                umax = float(torch.max(torch.abs(u))) if isinstance(u, torch.Tensor) else abs(u)
+                rate += umax / float(h)
+        return self._cfl / rate if rate > 0.0 else float('inf')
 
 # =====================================================================================
 
@@ -903,12 +1153,15 @@ class setup_simulation(setup_io):
         """
         Right hand side of the level set evolution for mobile fields.
         """
-        if self._curvature_form == 'laplacian':
+        mg = self._get_reduced_mobility()
+        if not isinstance(mg, torch.Tensor) and mg == 0.0:
+            return torch.zeros_like(phi)                    # pure advection
+        if self._curvature_form == 'Laplacian':
             term = self.get_laplacian(phi)
         else:
             term = self.get_curvature_flow_term(phi)
-        rhs = term.mul_(self._get_reduced_mobility())
-        if self._anisotropy_form == 'gradient' and isinstance(self._interface_energy, torch.Tensor):
+        rhs = term.mul_(mg)
+        if self._anisotropy_form == 'Gradient' and isinstance(self._interface_energy, torch.Tensor):
             if self._energy_grad_d is None:
                 self._energy_grad_d = self.get_gradient(self._interface_energy)
             for g_gamma, g_phi in zip(self._energy_grad_d, self.get_gradient(phi)):
@@ -1003,6 +1256,25 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
+    def _eval_pair_function(self, fn: Callable, a: np.ndarray, b: np.ndarray, n: np.ndarray) -> np.ndarray:
+        """
+        Evaluate an interface energy or mobility function `fn(domain_a, domain_b, normal)`.
+
+        If the function never reads its normal argument, it is evaluated once
+        for each distinct pair of domains and the values are spread to all
+        points. Otherwise it is evaluated at every point.
+        """
+        a = np.asarray(a)
+        b = np.asarray(b)
+        if a.size > 64 and not _reads_argument(fn, 2):
+            key = a.astype(np.int64) * (int(max(a.max(), b.max())) + 1) + b
+            _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+            values = np.asarray(fn(a[first], b[first], n[first]), dtype=float) * np.ones(first.size)
+            return values[inverse.reshape(-1)]
+        return np.asarray(fn(a, b, n), dtype=float) * np.ones(a.size)
+
+# =====================================================================================
+
     def get_junction_weights(self) -> Optional[Dict[str, np.ndarray]]:
         """
         Source term weights near junctions, from the local interface energies.
@@ -1062,13 +1334,14 @@ class setup_simulation(setup_io):
         values = torch.stack([v.reshape(-1)[P] for v in vals], dim=1)
         normals = torch.zeros((P.numel(), 3, self._ndim), dtype=self._dtype_gpu, device=self._device)
         for k in mob:
-            sel = fields == int(k)
-            if not bool(sel.any()):
+            rows, col = torch.nonzero(fields == int(k), as_tuple=True)
+            if rows.numel() == 0:
                 continue
             grad = self.get_gradient(self._phi_d[k])
-            gk = torch.stack([g.reshape(-1)[P] for g in grad], dim=1)
-            nk = -gk / torch.clamp(torch.linalg.norm(gk, dim=1, keepdim=True), min=1.0e-12)
-            normals = torch.where(sel[:, :, None], nk[:, None, :], normals)
+            pts = P[rows]
+            gk = torch.stack([g.reshape(-1)[pts] for g in grad], dim=1)
+            del grad
+            normals[rows, col] = -gk / torch.clamp(torch.linalg.norm(gk, dim=1, keepdim=True), min=1.0e-12)
         idx = P.cpu().numpy()
         f_np = fields.cpu().numpy()
         v_np = values.cpu().numpy().astype(float)
@@ -1108,7 +1381,7 @@ class setup_simulation(setup_io):
         def pair_energy(r, s):
             n = n_np[:, r] - n_np[:, s]
             n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1.0e-12)
-            return np.asarray(self._energy_fn(dom[:, r], dom[:, s], n), dtype=float) * np.ones(len(idx))
+            return self._eval_pair_function(self._energy_fn, dom[:, r], dom[:, s], n)
         g01, g02, g12 = pair_energy(0, 1), pair_energy(0, 2), pair_energy(1, 2)
         e = np.stack([g01 + g02 - g12, g01 + g12 - g02, g02 + g12 - g01], axis=1) / 2.0
         e_mean = np.mean(e, axis=1, keepdims=True)
@@ -1171,81 +1444,100 @@ class setup_simulation(setup_io):
             'domain_b' (domain across the interface) and 'normal' (unit normal
             pointing from domain_a into domain_b, shape (n, ndim)).
         """
+        return self._get_interface_neighbors(width)[0]
+
+# =====================================================================================
+
+    def _get_interface_neighbors(self, width: Optional[float] = None) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
+        """
+        As `get_interface_neighbors()`, but also return the domain map it used.
+        """
         h = float(np.max(self._ddiv))
         w = 1.5 * h if width is None else float(width)
         mob = np.flatnonzero(self._field_mobile)
-        v1 = torch.full(self._phi_d.shape[1:], -float('inf'), dtype=self._dtype_gpu, device=self._device)
+        dev = self._device
+        v1 = torch.full(self._phi_d.shape[1:], -float('inf'), dtype=self._dtype_gpu, device=dev)
         v2 = v1.clone()
-        i1 = torch.full(v1.shape, -1, dtype=torch.long, device=self._device)
+        i1 = torch.full(v1.shape, -1, dtype=torch.int32, device=dev)
         i2 = i1.clone()
         for k in mob:
             v = self._phi_d[k]
             larger = v > v1
             second = (~larger) & (v > v2)
             v2 = torch.where(larger, v1, torch.where(second, v, v2))
-            i2 = torch.where(larger, i1, torch.where(second, torch.full_like(i2, int(k)), i2))
+            i2 = torch.where(larger, i1, torch.where(second, int(k), i2))
             v1 = torch.where(larger, v, v1)
-            i1 = torch.where(larger, torch.full_like(i1, int(k)), i1)
-        zone = ((v1 - v2) < 2.0 * w) & (v1 > -w)
-        P = torch.nonzero(zone.reshape(-1)).reshape(-1)
+            i1 = torch.where(larger, int(k), i1)
+        del larger, second
+        P = torch.nonzero((((v1 - v2) < 2.0 * w) & (v1 > -w)).reshape(-1)).reshape(-1)
         own = i1.reshape(-1)[P]
         neighbor = i2.reshape(-1)[P]
+        del v1, v2, i1, i2
 
-        normals, values = {}, {}
-        n_own = torch.zeros((P.numel(), self._ndim), dtype=self._dtype_gpu, device=self._device)
+        # Normal of the own field, then the neighbor field with the most nearly opposite
+        # normal, one field at a time so that memory scales with the number of points
+        def normal_at(k, pts):
+            g = torch.stack([gr.reshape(-1)[pts] for gr in self.get_gradient(self._phi_d[k])], dim=1)
+            return -g / torch.clamp(torch.linalg.norm(g, dim=1, keepdim=True), min=1.0e-12)
+
+        n_own = torch.zeros((P.numel(), self._ndim), dtype=self._dtype_gpu, device=dev)
         for k in mob:
-            grad = self.get_gradient(self._phi_d[k])
-            gk = torch.stack([g.reshape(-1)[P] for g in grad], dim=1)
-            nk = -gk / torch.clamp(torch.linalg.norm(gk, dim=1, keepdim=True), min=1.0e-12)
-            normals[k] = nk
-            values[k] = self._phi_d[k].reshape(-1)[P]
-            n_own = torch.where((own == int(k))[:, None], nk, n_own)
-        best = torch.full((P.numel(),), float('inf'), dtype=self._dtype_gpu, device=self._device)
+            sel = torch.nonzero(own == int(k)).reshape(-1)
+            if sel.numel():
+                n_own[sel] = normal_at(k, P[sel])
+        best = torch.full((P.numel(),), float('inf'), dtype=self._dtype_gpu, device=dev)
         for k in mob:
-            valid = (own != int(k)) & (values[k] > -w)
-            dot = (n_own * normals[k]).sum(dim=1)
+            valid = (own != int(k)) & (self._phi_d[k].reshape(-1)[P] > -w)
+            dot = (n_own * normal_at(k, P)).sum(dim=1)
             better = valid & (dot < best)
-            neighbor = torch.where(better, torch.full_like(neighbor, int(k)), neighbor)
+            neighbor = torch.where(better, int(k), neighbor)
             best = torch.where(better, dot, best)
+        del best, valid, dot, better
 
-        # Domains at the point and across the interface, from the domain map
+        # Domains at the point and across the interface, sampled from the domain map
+        # at short steps along the normal
         dm = self.get_domain_map()
-        idx = P.cpu().numpy()
-        n_np = n_own.cpu().numpy().astype(float)
-        nb_np = neighbor.cpu().numpy()
-        coords = np.array(np.unravel_index(idx, tuple(self._ndiv)))
-        dom_a = dm.reshape(-1)[idx]
-        field_of = np.full(int(self._domain_ids.max()) + 2, -1)
+        dm_flat = torch.as_tensor(dm, device=dev).reshape(-1)
+        field_of = np.full(int(self._domain_ids.max()) + 2, -1, dtype=np.int64)
         field_of[self._domain_ids] = self._domain_field
-        dom_b = np.full(idx.size, -1, dtype=np.int64)
+        field_of = torch.as_tensor(field_of, device=dev)
+        dom_a = dm_flat[P].long()
+        shape = [int(n) for n in self._ndiv]
+        strides = [int(np.prod(shape[a + 1:])) for a in range(self._ndim)]
+        coords = [torch.div(P, strides[a], rounding_mode='floor').remainder_(shape[a]) for a in range(self._ndim)]
+        n64 = n_own.double()
         samples = []
         for t in (1.0, 1.5, 2.0, 2.5):
-            q = []
+            flat = torch.zeros_like(P)
             for a in range(self._ndim):
-                qa = coords[a] + np.rint(t * h * n_np[:, a] / self._ddiv[a]).astype(int)
-                n = int(self._ndiv[a])
-                qa = np.mod(qa, n) if self._bc[a] == 'PERIODIC' else np.clip(qa, 0, n - 1)
-                q.append(qa)
-            samples.append(dm[tuple(q)])
+                qa = coords[a] + torch.round(t * h * n64[:, a] / float(self._ddiv[a])).long()
+                qa = qa.remainder(shape[a]) if self._bc[a] == 'PERIODIC' else qa.clamp(0, shape[a] - 1)
+                flat.add_(qa * strides[a])
+            samples.append(dm_flat[flat].long())
+        del coords, flat
+        dom_b = torch.full_like(dom_a, -1)
         for dq in samples:
-            hit = (dom_b < 0) & (dq >= 0) & (dq != dom_a) & (field_of[np.clip(dq, 0, None)] == nb_np)
-            dom_b[hit] = dq[hit]
+            hit = (dom_b < 0) & (dq >= 0) & (dq != dom_a) & (field_of[dq.clamp(min=0)] == neighbor.long())
+            dom_b = torch.where(hit, dq, dom_b)
         for dq in samples:
             hit = (dom_b < 0) & (dq >= 0) & (dq != dom_a)
-            dom_b[hit] = dq[hit]
+            dom_b = torch.where(hit, dq, dom_b)
         ok = (dom_a >= 0) & (dom_b >= 0)
-        return {'index': idx[ok], 'domain_a': dom_a[ok], 'domain_b': dom_b[ok], 'normal': n_np[ok]}
+        return {'index': P[ok].cpu().numpy(), 'domain_a': dom_a[ok].cpu().numpy(), 'domain_b': dom_b[ok].cpu().numpy(),
+                'normal': n64[ok].cpu().numpy()}, dm
 
 # =====================================================================================
 
-    def _extend_to_grid(self, index: np.ndarray, values: np.ndarray) -> torch.Tensor:
+    def _extend_to_grid(self, nearest: torch.Tensor, values: np.ndarray) -> torch.Tensor:
         """
         Extend values given at interface points to the whole grid.
 
-        Every grid point takes the value of the nearest interface point, after
-        which `property_smoothing` passes of neighbor averaging are applied.
+        `nearest` holds, at every grid point, the position of the nearest
+        interface point (from `_get_nearest_map()`). Every grid point takes the
+        value of that point, after which `property_smoothing` passes of neighbor
+        averaging are applied.
         """
-        field = self.to_device(np.asarray(values, dtype=float)[self._get_nearest_index(index)])
+        field = self.to_device(np.asarray(values, dtype=float))[nearest]
         for _ in range(self._property_smoothing):
             avg = torch.zeros_like(field)
             for a in range(self._ndim):
@@ -1255,11 +1547,29 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
+    def _get_nearest_map(self, index: np.ndarray) -> torch.Tensor:
+        """
+        For every grid point, the position in `index` (flat grid indices) of the nearest listed point.
+
+        On GPUs the points are found on the device by jump flooding
+        (`_get_nearest_index_device()`), on CPUs by the exact Euclidean distance
+        transform of SciPy (`_get_nearest_index()`), which is faster there.
+        Distances use the grid spacings. Returns a device tensor with the shape
+        of the grid.
+        """
+        if self._device.type == 'cuda':
+            return self._get_nearest_index_device(index)
+        return torch.as_tensor(self._get_nearest_index(index), device=self._device)
+
+# =====================================================================================
+
     def _get_nearest_index(self, index: np.ndarray) -> np.ndarray:
         """
         For every grid point, the position in `index` (flat grid indices) of the nearest listed point.
 
-        Periodic axes are honored. The result has the shape of the grid.
+        Exact Euclidean distance transform on the host. Periodic axes are honored
+        within a padding of the band width (or six grid spacings). The result has
+        the shape of the grid.
         """
         pos = np.full(int(np.prod(self._ndiv)), -1, dtype=np.int64)
         pos[index] = np.arange(len(index))
@@ -1267,8 +1577,111 @@ class setup_simulation(setup_io):
         pads = self._get_pad_width(self._get_band_distance() or 6.0 * float(np.max(self._ddiv)))
         if any(p[0] for p in pads):
             pos = np.pad(pos, pads, mode='wrap')
-        _, inds = ndi.distance_transform_edt(pos < 0, return_indices=True)
-        return self._crop(pos[tuple(inds)], pads)
+        _, inds = ndi.distance_transform_edt(pos < 0, sampling=[float(d) for d in self._ddiv], return_indices=True)
+        out = self._crop(pos[tuple(inds)], pads)
+        return out.astype(np.int32) if len(index) < 2 ** 31 else out
+
+# =====================================================================================
+
+    def _get_nearest_index_device(self, index: np.ndarray, slab_points: int = 1 << 20) -> torch.Tensor:
+        """
+        For every grid point, the position in `index` (flat grid indices) of the nearest listed point, on the device.
+
+        Jump flooding (Rong and Tan 2006). Every grid point keeps the
+        displacement, in grid steps, to the nearest listed point found so far
+        and the squared distance to it. In passes with steps k = 2^m, ..., 2, 1,
+        every point is offered the point found by its neighbors at distance k,
+        here one axis at a time, and a last pass over all 3^d - 1 neighbors at
+        distance 1 removes most remaining errors. Periodic axes wrap, so the
+        displacement is the shortest periodic one. In tests against the exact
+        transform, the chosen point was farther away than the nearest one at
+        0.2 percent of the points or fewer, and by at most 0.3 grid spacings.
+        Memory is d small integer fields and one float field, plus slabs of
+        `slab_points` points.
+
+        Returns an int32 device tensor (int64 for more than 2^31 points) with
+        the shape of the grid.
+        """
+        shape = tuple(int(n) for n in self._ndiv)
+        nd = self._ndim
+        dev = self._device
+        periodic = [bc == 'PERIODIC' for bc in self._bc]
+        h2 = [float(d) ** 2 for d in self._ddiv]
+        itype = torch.int16 if max(shape) < 2 ** 15 else torch.int32
+        disp = [torch.zeros(shape, dtype=itype, device=dev) for _ in range(nd)]
+        best = torch.full(shape, float('inf'), dtype=torch.float32, device=dev)
+        index = np.asarray(index, dtype=np.int64)
+        idx_d = torch.as_tensor(index, device=dev)
+        best.view(-1)[idx_d] = 0.0
+
+        def pieces(n, s, per):
+            # (destination start, source start, length) along one axis for the source p + s
+            if per:
+                s %= n
+                return [(0, 0, n)] if s == 0 else [(0, s, n - s), (n - s, 0, s)]
+            if s == 0:
+                return [(0, 0, n)]
+            if abs(s) >= n:
+                return []
+            return [(0, s, n - s)] if s > 0 else [(-s, 0, n + s)]
+
+        def offer(o):
+            for combo in itertools.product(*[pieces(shape[a], o[a], periodic[a]) for a in range(nd)]):
+                lens = [c[2] for c in combo]
+                chunk = max(1, slab_points // max(1, int(np.prod(lens[1:]))))
+                for r in range(0, lens[0], chunk):
+                    m = min(chunk, lens[0] - r)
+                    dst = (slice(combo[0][0] + r, combo[0][0] + r + m),) + tuple(slice(c[0], c[0] + c[2]) for c in combo[1:])
+                    src = (slice(combo[0][1] + r, combo[0][1] + r + m),) + tuple(slice(c[1], c[1] + c[2]) for c in combo[1:])
+                    cand = [disp[a][src] + o[a] if o[a] else disp[a][src].clone() for a in range(nd)]
+                    d2 = cand[0].float().square_().mul_(h2[0])
+                    for a in range(1, nd):
+                        d2.add_(cand[a].float().square_().mul_(h2[a]))
+                    d2.masked_fill_(torch.isinf(best[src]), float('inf'))
+                    bd = best[dst]
+                    better = d2 < bd
+                    bd.copy_(torch.where(better, d2, bd))
+                    for a in range(nd):
+                        dd = disp[a][dst]
+                        dd.copy_(torch.where(better, cand[a], dd))
+
+        k = 1 << max(0, int(np.ceil(np.log2(max(shape)))) - 1)
+        while k >= 1:
+            for a in range(nd):
+                for sgn in (1, -1):
+                    o = [0] * nd
+                    o[a] = sgn * k
+                    offer(o)
+            k //= 2
+        for o in itertools.product((-1, 0, 1), repeat=nd):
+            if any(o):
+                offer(list(o))
+        del best
+
+        # Flat index of the chosen points, then their positions in `index`
+        perm = None
+        if index.size > 1 and np.any(np.diff(index) < 0):
+            perm = np.argsort(index, kind='stable')
+            idx_d = idx_d[torch.as_tensor(perm, device=dev)]
+            perm = torch.as_tensor(perm, device=dev)
+        strides = [int(np.prod(shape[a + 1:])) for a in range(nd)]
+        out = torch.empty(shape, dtype=torch.int32 if index.size < 2 ** 31 else torch.int64, device=dev)
+        chunk = max(1, slab_points // max(1, int(np.prod(shape[1:]))))
+        for r in range(0, shape[0], chunk):
+            m = min(chunk, shape[0] - r)
+            flat = None
+            for a in range(nd):
+                c = torch.arange(r, r + m, device=dev) if a == 0 else torch.arange(shape[a], device=dev)
+                c = c.view([-1 if b == a else 1 for b in range(nd)]) + disp[a][r:r + m].long()
+                if periodic[a]:
+                    c = c.remainder(shape[a])
+                c = c * strides[a]
+                flat = c if flat is None else flat + c
+            p = torch.searchsorted(idx_d, flat.reshape(-1))
+            if perm is not None:
+                p = perm[p]
+            out[r:r + m] = p.reshape(flat.shape).to(out.dtype)
+        return out
 
 # =====================================================================================
 
@@ -1281,7 +1694,7 @@ class setup_simulation(setup_io):
         `set_interface_energy()` and `set_interface_mobility()` are evaluated at
         the interface points and extended to the whole grid, and so are the
         stored energy differences given by `set_stored_energy()`. With the
-        'stiffness' form, the interface stiffness is evaluated as well, by finite
+        'Stiffness' form, the interface stiffness is evaluated as well, by finite
         differences of the energy with respect to the inclination angle. Call it
         at regular intervals, for example together with `do_reinitialization()`.
         It is called automatically by `do_step_update()` when the fields are
@@ -1292,33 +1705,35 @@ class setup_simulation(setup_io):
             return
         if self._verbose:
             tstart = time.time()
-        nb = self.get_interface_neighbors()
+        nb, dm = self._get_interface_neighbors()
         a, b, n, idx = nb['domain_a'], nb['domain_b'], nb['normal'], nb['index']
         if idx.size == 0:
             self._stored_maps = None
             self._properties_valid = True
             return
+        near = self._get_nearest_map(idx)                # found once, used by every property
         if self._mobility_fn is not None:
-            self._interface_mobility = self._extend_to_grid(idx, np.asarray(self._mobility_fn(a, b, n), dtype=float))
+            self._interface_mobility = self._extend_to_grid(near, self._eval_pair_function(self._mobility_fn, a, b, n))
         if self._energy_fn is not None:
             self._junction_weights = None
-            gamma = np.asarray(self._energy_fn(a, b, n), dtype=float)
-            self._interface_energy = self._extend_to_grid(idx, gamma)
+            gamma = self._eval_pair_function(self._energy_fn, a, b, n)
+            self._interface_energy = self._extend_to_grid(near, gamma)
             self._energy_grad_d = None
-            if self._anisotropy_form == 'stiffness':
+            if self._anisotropy_form == 'Stiffness':
                 dth = 0.05
                 c, s_ = np.cos(dth), np.sin(dth)
                 n_p = np.stack([c * n[:, 0] - s_ * n[:, 1], s_ * n[:, 0] + c * n[:, 1]], axis=1)
                 n_m = np.stack([c * n[:, 0] + s_ * n[:, 1], -s_ * n[:, 0] + c * n[:, 1]], axis=1)
-                stiffness = gamma + (np.asarray(self._energy_fn(a, b, n_p)) - 2.0 * gamma
-                                     + np.asarray(self._energy_fn(a, b, n_m))) / dth ** 2
+                stiffness = gamma + (self._eval_pair_function(self._energy_fn, a, b, n_p) - 2.0 * gamma
+                                     + self._eval_pair_function(self._energy_fn, a, b, n_m)) / dth ** 2
                 low = stiffness < 0.05 * gamma
                 if np.any(low):
                     print(f"Warning: negative or small interface stiffness at {int(low.sum())} points was raised to 0.05 gamma (the anisotropy makes the problem ill posed there)")
                     stiffness = np.maximum(stiffness, 0.05 * gamma)
-                self._stiffness_d = self._extend_to_grid(idx, stiffness)
+                self._stiffness_d = self._extend_to_grid(near, stiffness)
         if self._stored_energy is not None:
-            self._stored_maps = self._get_stored_energy_maps(nb)
+            self._stored_maps = self._get_stored_energy_maps(nb, near, dm)
+        del near
         self._properties_valid = True
         if self._verbose:
             print(f'Property update at {idx.size} interface points: {time.time() - tstart:.3f} s')
@@ -1329,8 +1744,9 @@ class setup_simulation(setup_io):
         """
         Advance all mobile level set fields by one time step.
 
-        The interfaces move by curvature, with local mobility and energy, and by
-        stored energy differences if these are set with `set_stored_energy()`. Immobile fields
+        The interfaces move by curvature, with local mobility and energy, by
+        stored energy differences if these are set with `set_stored_energy()` and
+        with a prescribed velocity field if one is set with `set_velocity_field()`. Immobile fields
         are not changed. The interaction correction and the reinitialization are
         separate calls, `do_interaction_correction()` and `do_reinitialization()`.
         The fields are processed in batches of `field_batch_size` fields to
@@ -1350,10 +1766,14 @@ class setup_simulation(setup_io):
         if self._dtime is not None and self._dtime > self.get_stable_dtime() / self._cfl:
             print(f"Warning: dtime={self._dtime:.3e} exceeds the explicit stability limit {self.get_stable_dtime()/self._cfl:.3e}")
         stored = self._stored_maps is not None
-        pin_mask = self._get_contact_cache()[0] if self._contact_condition == 'pinned' else None
+        advect = self._velocity_static is not None or self._velocity_fn is not None
+        pin_mask = self._get_contact_cache()[0] if self._contact_condition == 'Pinned' else None
 
         # Constraint residual S = sum_j H(phi_j) - 1 for the 'Source' and 'Lagrange' corrections
         method = self._correction_method
+        mg = self._get_reduced_mobility()
+        if method in ('SOURCE', 'LAGRANGE') and not isinstance(mg, torch.Tensor) and mg == 0.0:
+            method = None                                   # both corrections act through the mobility
         residual = self._get_constraint_residual() if method in ('SOURCE', 'LAGRANGE') else None
         if method == 'SOURCE':
             mg = self._get_reduced_mobility()
@@ -1364,9 +1784,11 @@ class setup_simulation(setup_io):
         q1 = q2 = 0.0
         width = float(np.min(self._ddiv))
 
-        def rhs_fn(v, batch, first_stage):
+        def rhs_fn(v, batch, first_stage, t_stage):
             nonlocal q1, q2
             r = self._get_rhs(v)
+            if advect:
+                r.sub_(self.get_advection_term(v, self.get_velocity(t_stage), self._advection_scheme))
             if pin_mask is not None:
                 r.masked_fill_(pin_mask, 0.0)
             if stored:
@@ -1389,7 +1811,11 @@ class setup_simulation(setup_io):
                         r[j].view(-1).index_add_(0, jidx, -source_scale * wj * dw * residual.reshape(-1)[jidx])
             return r
 
-        for batch in self._get_field_batches(np.flatnonzero(self._field_mobile)):
+        batches = list(self._get_field_batches(np.flatnonzero(self._field_mobile)))
+        # A time dependent velocity is kept for all stage times only when several batches reuse it
+        self._velocity_cache_size = 1 if len(batches) == 1 else 3
+        t0 = self._time
+        for batch in batches:
             contiguous = batch[-1] - batch[0] + 1 == batch.size
             if contiguous:
                 u = self._phi_d[int(batch[0]):int(batch[-1]) + 1]   # view, updated in place
@@ -1397,23 +1823,29 @@ class setup_simulation(setup_io):
                 index = torch.as_tensor(batch, device=self._device)
                 u = self._phi_d[index]                              # copy, written back below
             self._apply_contact_condition(u, batch)
-            if self._update_scheme == 'euler':
-                u_new = u + dt * rhs_fn(u, batch, True)
-            elif self._update_scheme == 'rk2':
-                u1 = u + dt * rhs_fn(u, batch, True)
-                u_new = 0.5 * u + 0.5 * (u1 + dt * rhs_fn(u1, batch, False))
+            # The stages are formed in place in the right hand side tensors, and u is updated in place
+            if self._update_scheme == 'Euler':
+                r = rhs_fn(u, batch, True, t0).mul_(dt)
+                u.add_(r)                                           # u + dt L(u)
+                del r
+            elif self._update_scheme == 'RK2':
+                u1 = rhs_fn(u, batch, True, t0).mul_(dt).add_(u)        # u1 = u + dt L(u)
+                r = rhs_fn(u1, batch, False, t0 + dt).mul_(dt).add_(u1) # u1 + dt L(u1)
                 del u1
+                u.mul_(0.5).add_(r.mul_(0.5))                       # u/2 + (u1 + dt L(u1))/2
+                del r
             else:
-                u1 = u + dt * rhs_fn(u, batch, True)
-                u2 = 0.75 * u + 0.25 * (u1 + dt * rhs_fn(u1, batch, False))
+                u1 = rhs_fn(u, batch, True, t0).mul_(dt).add_(u)        # u1 = u + dt L(u)
+                u2 = rhs_fn(u1, batch, False, t0 + dt).mul_(dt).add_(u1) # u1 + dt L(u1)
                 del u1
-                u_new = u / 3.0 + 2.0 / 3.0 * (u2 + dt * rhs_fn(u2, batch, False))
+                u2.mul_(0.25).add_(0.75 * u)                        # u2 = 3u/4 + (u1 + dt L(u1))/4
+                r = rhs_fn(u2, batch, False, t0 + 0.5 * dt).mul_(dt).add_(u2) # u2 + dt L(u2)
                 del u2
-            if contiguous:
-                u.copy_(u_new)
-            else:
-                self._phi_d[index] = u_new
-            del u, u_new
+                u.div_(3.0).add_(r.mul_(2.0 / 3.0))                 # u/3 + 2(u2 + dt L(u2))/3
+                del r
+            if not contiguous:
+                self._phi_d[index] = u
+            del u
         if method == 'LAGRANGE':
             # Lagrange multiplier for the next step (Zhao et al. 1996, Hallberg and Bulatov 2019)
             self._lambda = q1 / q2 if q2 > 0 else 0.0
@@ -1451,9 +1883,9 @@ class setup_simulation(setup_io):
         `0.1 h^2 kappa`. Reinitializing after every time step therefore changes
         the effective mobility by an amount that does not decrease with grid
         refinement (about 20 percent for a shrinking circle). With the default
-        'full' curvature form, reinitialization every 10 to 20 steps gives an
+        'Full' curvature form, reinitialization every 10 to 20 steps gives an
         area shrinkage rate within one percent of the exact value. The
-        'laplacian' form needs signed distance functions at every step and is
+        'Laplacian' form needs signed distance functions at every step and is
         therefore more sensitive to this error.
         """
         if self._phi_d is None:
@@ -1463,10 +1895,24 @@ class setup_simulation(setup_io):
         method = self._reinit_method if method is None else str(method).upper()
         band = self._get_band_distance(band_width)
         targets = np.flatnonzero(self._field_mobile) if fields is None else [k for k in fields if self._field_mobile[k]]
+        if method == 'PDE':
+            # Fields are reinitialized together in groups of at most about 4 million grid points,
+            # which reduces the number of kernel launches on small grids and bounds the memory
+            per_group = max(1, (1 << 22) // int(np.prod(self._ndiv)))
+            targets = list(targets)
+            for i in range(0, len(targets), per_group):
+                group = targets[i:i + per_group]
+                if len(group) == 1:
+                    self._phi_d[group[0]] = self._reinit_pde(self._phi_d[group[0]], band)
+                else:
+                    index = torch.as_tensor(group, device=self._device)
+                    self._phi_d[index] = self._reinit_pde(self._phi_d[index], band)
+                if band is not None:
+                    for k in group:
+                        self._phi_d[k].clamp_(-band, band)
+            targets = []
         for k in targets:
-            if method == 'PDE':
-                self._phi_d[k] = self._reinit_pde(self._phi_d[k], band)
-            elif method == 'FSM':
+            if method == 'FSM':
                 self._phi_d[k] = self._get_sdf_fsm(self._phi_d[k])
             elif method in ('FMM', 'BRUTE'):
                 self._phi_d[k] = self.to_device(self.get_sdf_from_field(self._phi_d[k], method=method, band=band))
@@ -1485,7 +1931,8 @@ class setup_simulation(setup_io):
         """
         Minmod limiter, the argument of smallest magnitude if both have the same sign, else zero.
         """
-        return torch.where(a * b > 0, torch.where(torch.abs(a) < torch.abs(b), a, b), torch.zeros_like(a))
+        r = torch.where(torch.abs(a) < torch.abs(b), a, b)
+        return r.masked_fill_(a * b <= 0, 0.0)
 
 # =====================================================================================
 
@@ -1522,6 +1969,40 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
+    @staticmethod
+    def _padded_view(buf: torch.Tensor, lead: int, axis: int, start: int, length: int) -> torch.Tensor:
+        """
+        View of a padded field: the interior along all spatial axes except `axis`,
+        where it covers `length` cells from padded index `start` (2 is the first
+        interior cell).
+        """
+        sl = [slice(None)] * lead + [slice(2, s - 2) for s in buf.shape[lead:]]
+        sl[lead + axis] = slice(start, start + length)
+        return buf[tuple(sl)]
+
+# =====================================================================================
+
+    def _get_limited_second_differences(self, buf: torch.Tensor, lead: int, axis: int,
+                                        scaled: bool = True) -> torch.Tensor:
+        """
+        Limited second differences of a padded field along an axis.
+
+        Returns `L` with `L[j] = minmod(d2[j-1], d2[j])` for interior points
+        `j = 0 .. n` along the axis, where `d2` is the undivided second
+        difference, divided by `2h` if `scaled`. The limited differences toward
+        the next and the previous neighbor are then `L[1:]` and `L[:-1]`, so
+        each minmod is computed once.
+        """
+        m = buf.shape[lead + axis] - 4
+        d = lead + axis
+        d2 = self._padded_view(buf, lead, axis, 1, m + 2) * 2.0
+        torch.sub(self._padded_view(buf, lead, axis, 2, m + 2), d2, out=d2)
+        d2.add_(self._padded_view(buf, lead, axis, 0, m + 2))          # points -1 .. m
+        lim = self._minmod(d2.narrow(d, 0, m + 1), d2.narrow(d, 1, m + 1))
+        return lim.div_(2.0 * float(self._ddiv[axis])) if scaled else lim
+
+# =====================================================================================
+
     def _reinit_pde(self, phi0: torch.Tensor, band: Optional[float]) -> torch.Tensor:
         """
         Second order reinitialization with subcell resolution (du Chéné, Min and Gibou 2008).
@@ -1536,8 +2017,15 @@ class setup_simulation(setup_io):
         iteration stops early when the largest update in the band falls below
         `1e-4 h dtau`, which makes frequent reinitialization of nearly signed
         distance fields cheap.
+
+        The field is iterated in a buffer with two ghost layers per side, so that
+        the neighbor values are views and not copies. The subcell distances are
+        found once and kept only at the grid links that the interface crosses.
+        With `use_compile`, each iteration runs as one compiled function.
         """
-        h = [float(v) for v in self._ddiv]
+        nd = self._ndim
+        lead = phi0.dim() - nd
+        n = list(phi0.shape[lead:])
         dtau = 0.5 / float(np.sum(1.0 / self._ddiv))
         if self._reinit_iterations is not None:
             n_iter = int(self._reinit_iterations)
@@ -1545,53 +2033,126 @@ class setup_simulation(setup_io):
             reach = band if band is not None else float(np.max(self._domain_size)) * 0.5
             n_iter = int(np.ceil(reach / dtau)) + 4
 
-        s = torch.sign(phi0)
-        inf = float('inf')
-        theta_p, theta_m = [], []
-        local = torch.ones_like(phi0)
-        for a in range(self._ndim):
-            p, m = self.get_shifted(phi0, a, 1), self.get_shifted(phi0, a, -1)
-            pp, mm = self.get_shifted(phi0, a, 2), self.get_shifted(phi0, a, -2)
-            d2_0, d2_p, d2_m = p - 2.0 * phi0 + m, pp - 2.0 * p + phi0, phi0 - 2.0 * m + mm
-            cross_p, cross_m = phi0 * p < 0, phi0 * m < 0
-            tp = torch.where(cross_p, self._get_crossing_fraction(phi0, p, self._minmod(d2_0, d2_p)), torch.full_like(phi0, inf))
-            tm = torch.where(cross_m, self._get_crossing_fraction(phi0, m, self._minmod(d2_0, d2_m)), torch.full_like(phi0, inf))
-            tp = torch.clamp(tp, min=1.0e-3)
-            tm = torch.clamp(tm, min=1.0e-3)
-            theta_p.append(tp)
-            theta_m.append(tm)
-            local = torch.minimum(local, torch.minimum(tp, tm))
-        dtau_local = dtau * local
-        positive = s > 0
+        buf = phi0.new_empty(list(phi0.shape[:lead]) + [v + 4 for v in n])
+        core = buf[tuple([slice(None)] * lead + [slice(2, 2 + v) for v in n])]
+        core.copy_(phi0)
+        self._fill_ghosts(buf, lead, 2)
+        flat0 = phi0.reshape(-1)
 
+        # Subcell crossings: flat index, padded flat index and fraction per axis and direction.
+        # coef holds the local pseudo time step dtau min(1, theta) times sign(phi0).
+        coef = torch.full_like(phi0, dtau)
+        cf = coef.view(-1)
+        pstride = buf.stride()
+        offset = torch.zeros_like(flat0, dtype=torch.long)
+        for d, v in enumerate(phi0.shape):
+            k = torch.arange(v, device=phi0.device).reshape([-1] + [1] * (phi0.dim() - d - 1))
+            offset = (offset.reshape(phi0.shape) + (k + (2 if d >= lead else 0)) * pstride[d]).reshape(-1)
+        cross = []
+        for a in range(nd):
+            lim = self._get_limited_second_differences(buf, lead, a, scaled=False)
+            links = []
+            for step in (1, -1):
+                nb = self._padded_view(buf, lead, a, 2 + step, n[a])
+                idx = torch.nonzero((phi0 * nb < 0).reshape(-1)).reshape(-1)
+                c_lim = lim.narrow(lead + a, 1 if step > 0 else 0, n[a]).reshape(-1)[idx]
+                t = self._get_crossing_fraction(flat0[idx], nb.reshape(-1)[idx], c_lim)
+                t = torch.clamp(t, min=1.0e-3)
+                cf[idx] = torch.minimum(cf[idx], dtau * t)
+                links.append((idx, offset[idx], t))
+            cross.append(links)
+            del lim
+        del offset
+        sgn = torch.sign(phi0)
+        coef.mul_(sgn)
         tol = 1.0e-4 * float(np.min(self._ddiv)) * dtau
         in_band = torch.abs(phi0) < (band if band is not None else float('inf'))
-        phi = phi0.clone()
+
+        step_fn = self._get_compiled_reinit_update() if self._use_compile else None
+        if step_fn is not None:
+            hs = tuple(float(v) for v in self._ddiv)
+            dense = []
+            for a in range(nd):
+                for idx, _, t in cross[a]:
+                    th = torch.full_like(phi0, float('inf'))
+                    th.view(-1)[idx] = t
+                    dense.append(th)
+            tps, tms = tuple(dense[0::2]), tuple(dense[1::2])
         for it in range(n_iter):
-            acc = torch.zeros_like(phi)
-            for a in range(self._ndim):
-                p, m = self.get_shifted(phi, a, 1), self.get_shifted(phi, a, -1)
-                pp, mm = self.get_shifted(phi, a, 2), self.get_shifted(phi, a, -2)
-                d2_0, d2_p, d2_m = p - 2.0 * phi + m, pp - 2.0 * p + phi, phi - 2.0 * m + mm
-                c_p, c_m = self._minmod(d2_0, d2_p), self._minmod(d2_0, d2_m)
-                tp, tm = theta_p[a], theta_m[a]
-                cross_p, cross_m = torch.isfinite(tp), torch.isfinite(tm)
-                tp_f = torch.where(cross_p, tp, torch.ones_like(tp))
-                tm_f = torch.where(cross_m, tm, torch.ones_like(tm))
-                dp = torch.where(cross_p, -phi / (tp_f * h[a]) - tp_f * c_p / (2.0 * h[a]),
-                                 (p - phi) / h[a] - c_p / (2.0 * h[a]))
-                dm = torch.where(cross_m, phi / (tm_f * h[a]) + tm_f * c_m / (2.0 * h[a]),
-                                 (phi - m) / h[a] + c_m / (2.0 * h[a]))
-                branch_pos = torch.maximum(torch.clamp(dm, min=0.0) ** 2, torch.clamp(dp, max=0.0) ** 2)
-                branch_neg = torch.maximum(torch.clamp(dm, max=0.0) ** 2, torch.clamp(dp, min=0.0) ** 2)
-                acc.add_(torch.where(positive, branch_pos, branch_neg))
-            update = dtau_local * s * (torch.sqrt(acc) - 1.0)
-            phi = phi - update
+            if step_fn is not None:
+                update = step_fn(buf, coef, tps, tms, hs, nd, lead)
+            else:
+                update = self._get_reinit_update(buf, lead, coef, sgn, cross)
+            core.sub_(update)
+            self._fill_ghosts(buf, lead, 2)
             # Stop early once the field has converged in the band (checked every 4 iterations)
             if it % 4 == 3 and float(torch.max(torch.abs(update) * in_band)) < tol:
                 break
-        return phi
+        return core.clone()
 
+# =====================================================================================
+
+    def _get_reinit_update(self, buf: torch.Tensor, lead: int, coef: torch.Tensor, sgn: torch.Tensor,
+                           cross: list) -> torch.Tensor:
+        """
+        One pseudo time step update of `_reinit_pde()`, evaluated in place where possible.
+
+        The one sided differences are evaluated everywhere as if no interface
+        were crossed and then replaced at the crossing links, where the values
+        are computed from the five point stencil gathered from the padded field.
+        """
+        nd = self._ndim
+        bf = buf.reshape(-1) if buf.is_contiguous() else None
+        acc = None
+        for a in range(nd):
+            h = float(self._ddiv[a])
+            d = lead + a
+            m = buf.shape[d] - 4
+            c = self._padded_view(buf, lead, a, 2, m)
+            lim = self._get_limited_second_differences(buf, lead, a)
+            dp = self._padded_view(buf, lead, a, 3, m) - c
+            dp.div_(h).sub_(lim.narrow(d, 1, m))
+            dm = c - self._padded_view(buf, lead, a, 1, m)
+            dm.div_(h).add_(lim.narrow(d, 0, m))
+            del lim
+            s = buf.stride(d)
+            for (idx, q, t), dd, step in zip(cross[a], (dp, dm), (1, -1)):
+                if idx.numel() == 0:
+                    continue
+                f0 = bf[q]
+                f1, fm1 = bf[q + step * s], bf[q - step * s]
+                f2 = bf[q + 2 * step * s]
+                d2_0 = (f1 - 2.0 * f0) + fm1 if step > 0 else (fm1 - 2.0 * f0) + f1
+                d2_n = (f2 - 2.0 * f1) + f0 if step > 0 else (f0 - 2.0 * f1) + f2
+                c_lim = self._minmod(d2_0, d2_n)
+                if step > 0:
+                    dd.view(-1)[idx] = -f0 / (t * h) - t * c_lim / (2.0 * h)
+                else:
+                    dd.view(-1)[idx] = f0 / (t * h) + t * c_lim / (2.0 * h)
+            # Godunov: max(relu(s dm), relu(-s dp))^2, the upwind branch for the sign s of phi0
+            dm.mul_(sgn).clamp_(min=0.0)
+            dp.mul_(sgn).neg_().clamp_(min=0.0)
+            torch.maximum(dm, dp, out=dm)
+            dm.square_()
+            del dp
+            acc = dm if acc is None else acc.add_(dm)
+        return acc.sqrt_().sub_(1.0).mul_(coef)
+
+# =====================================================================================
+
+    def _get_compiled_reinit_update(self):
+        """
+        The compiled update of `_reinit_pde()`, or None if compilation is not available.
+        """
+        global _COMPILED_REINIT_UPDATE
+        if _COMPILED_REINIT_UPDATE is None:
+            try:
+                _COMPILED_REINIT_UPDATE = _compile(_reinit_update_dense)
+            except Exception as err:                                  # pragma: no cover
+                print(f"Warning: torch.compile is not available ({err}), using the uncompiled reinitialization")
+                self._use_compile = False
+                return None
+        return _COMPILED_REINIT_UPDATE
 # =====================================================================================
 
     def do_interaction_correction(self, method: Optional[str] = None, report: bool = False) -> Optional[Dict[str, float]]:
@@ -1696,33 +2257,35 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def _label_components(self, mask: np.ndarray) -> tuple:
+    def _label_components(self, values: np.ndarray) -> tuple:
         """
-        Connected components of a mask, joined across periodic boundaries.
+        Connected components of the regions of equal value in an integer map, joined
+        across periodic boundaries. Points with negative values are background.
+
+        Returns the component labels (0 for background) and the number of components.
         """
-        lab, n = ndi.label(mask)
+        from skimage import measure
+        lab, n = measure.label(values, background=-1, connectivity=1, return_num=True)
         if n == 0:
             return lab, 0
-        parent = np.arange(n + 1)
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
+        rows, cols = [], []
         for a in range(self._ndim):
             if self._bc[a] != 'PERIODIC':
                 continue
-            first = np.take(lab, 0, axis=a)
-            last  = np.take(lab, -1, axis=a)
-            both = (first > 0) & (last > 0)
-            for p, q in zip(first[both], last[both]):
-                rp, rq = find(p), find(q)
-                if rp != rq:
-                    parent[max(rp, rq)] = min(rp, rq)
-        roots = np.array([find(x) for x in range(n + 1)])
-        uniq, relabel = np.unique(roots, return_inverse=True)
-        lab = relabel[lab]
-        return lab, uniq.size - 1
+            first, last = np.take(lab, 0, axis=a), np.take(lab, -1, axis=a)
+            same = (first > 0) & (last > 0) & (np.take(values, 0, axis=a) == np.take(values, -1, axis=a))
+            rows.append(first[same])
+            cols.append(last[same])
+        if rows and sum(r.size for r in rows):
+            r, c = np.concatenate(rows), np.concatenate(cols)
+            graph = sparse.coo_matrix((np.ones(r.size), (r, c)), shape=(n + 1, n + 1))
+            n_cc, cc = sparse.csgraph.connected_components(graph, directed=False)
+            # Renumber so that background stays 0 and components are 1 .. n
+            uniq, relabel = np.unique(cc[1:], return_inverse=True)
+            lut = np.concatenate([[0], relabel + 1])
+            lab = lut[lab]
+            n = uniq.size
+        return lab, n
 
 # =====================================================================================
 
@@ -1746,70 +2309,187 @@ class setup_simulation(setup_io):
         domain_map : ndarray of int, shape ndiv
             Domain ID at each grid point, -1 in voids.
         """
-        phi = self.get_phi()
-        field_of_point = np.argmax(phi, axis=0)
-        positive = np.max(phi, axis=0) > 0
+        # Field with the largest value at every point, found on the device, -1 where no field is positive
+        phi = self._phi_d
+        vals, fidx = torch.max(phi, dim=0)
+        positive = vals > 0
         imm = np.flatnonzero(~self._field_mobile)
         if imm.size:
-            in_imm = phi[imm].max(axis=0) > 0
-            field_of_point = np.where(in_imm, imm[np.argmax(phi[imm], axis=0)], field_of_point)
-        domain_map = np.full(tuple(self._ndiv), -1, dtype=np.int64)
-        prev = self._domain_map_prev if self._domain_map_prev is not None else self._domain_map0
+            imm_d = torch.as_tensor(imm, device=self._device)
+            vi, ii = torch.max(phi[imm_d], dim=0)
+            fidx = torch.where(vi > 0, imm_d[ii], fidx)
+            del vi, ii
+        fmap = torch.where(positive, fidx, torch.full_like(fidx, -1)).to(torch.int32).cpu().numpy()
+        del vals, fidx, positive
         n_fields = phi.shape[0]
-        for k in range(n_fields):
-            ids_k = self._domain_ids[self._domain_field == k]
-            region = (field_of_point == k) & positive
-            if ids_k.size == 0 or not region.any():
-                continue
-            if ids_k.size == 1:
-                domain_map[region] = ids_k[0]
-                continue
-            lab, n = self._label_components(region)
-            sel = lab > 0
-            comp = lab[sel]
-            comp_to_id = np.full(n + 1, -1, dtype=np.int64)
-            if prev is not None:
-                p = prev[sel]
-                ok = np.isin(p, ids_k)
-                if ok.any():
-                    pairs, counts = np.unique(np.stack([comp[ok], p[ok]]), axis=1, return_counts=True)
-                    order = np.lexsort((-counts, pairs[0]))
-                    pairs, counts = pairs[:, order], counts[order]
-                    first = np.concatenate([[True], pairs[0, 1:] != pairs[0, :-1]])
-                    comp_to_id[pairs[0, first]] = pairs[1, first]
+        ids, dfield = self._domain_ids, self._domain_field
+        n_per_field = np.bincount(dfield, minlength=n_fields)
+        single = np.full(n_fields + 1, -1, dtype=np.int64)       # last entry for fmap = -1
+        alone = n_per_field[dfield] == 1
+        single[dfield[alone]] = ids[alone]
+        domain_map = single[fmap]
+        multi = (fmap >= 0) & (n_per_field[np.clip(fmap, 0, None)] >= 2)
+        if not multi.any():
+            self._domain_map_prev = domain_map
+            return domain_map
+
+        # Fields holding several domains: components of each field, matched to the previous map
+        lab, n = self._label_components(np.where(multi, fmap, -1))
+        sel = lab > 0
+        comp = lab[sel]
+        comp_field = np.full(n + 1, -1, dtype=np.int64)
+        comp_field[comp] = fmap[sel]
+        comp_to_id = np.full(n + 1, -1, dtype=np.int64)
+        prev = self._domain_map_prev if self._domain_map_prev is not None else self._domain_map0
+        if prev is not None:
+            p = prev[sel]
+            known = np.isin(p, ids)
+            pos = np.searchsorted(ids, np.where(known, p, ids[0]))
+            ok = known & (dfield[pos] == comp_field[comp])
+            if ok.any():
+                n_ids = ids.size
+                key = comp[ok].astype(np.int64) * n_ids + pos[ok]
+                if (n + 1) * n_ids <= 50_000_000:
+                    counts = np.bincount(key, minlength=(n + 1) * n_ids).reshape(n + 1, n_ids)
+                    best = np.argmax(counts, axis=1)
+                    rows = np.arange(n + 1)
+                    has = counts[rows, best] > 0
+                    comp_to_id[has] = ids[best[has]]
                     # Coalescence check, a second domain covering a sizable part of a component
                     size = np.bincount(comp, minlength=n + 1)
-                    second = ~first
-                    for c, d, cnt in zip(pairs[0, second], pairs[1, second], counts[second]):
+                    big = (counts > 0.2 * size[:, None]) & (counts > 4)
+                    big[rows, best] = False
+                    for c, j in zip(*np.nonzero(big)):
+                        print(f"Warning: domains {comp_to_id[c]} and {ids[j]} in field {comp_field[c]} may have coalesced, call do_recoloring() more often")
+                else:
+                    keys, counts = np.unique(key, return_counts=True)
+                    c_of, j_of = keys // n_ids, keys % n_ids
+                    order = np.lexsort((-counts, c_of))
+                    c_of, j_of, counts = c_of[order], j_of[order], counts[order]
+                    first = np.concatenate([[True], c_of[1:] != c_of[:-1]])
+                    comp_to_id[c_of[first]] = ids[j_of[first]]
+                    size = np.bincount(comp, minlength=n + 1)
+                    for c, j, cnt in zip(c_of[~first], j_of[~first], counts[~first]):
                         if cnt > 0.2 * size[c] and cnt > 4:
-                            print(f"Warning: domains {comp_to_id[c]} and {d} in field {k} may have coalesced, call do_recoloring() more often")
-            domain_map[sel] = comp_to_id[comp]
-            # Fragments without a match get the ID of the nearest matched domain of the field
-            unmatched = sel & (domain_map == -1)
-            matched = region & (domain_map >= 0)
-            if unmatched.any() and matched.any():
+                            print(f"Warning: domains {comp_to_id[c]} and {ids[j]} in field {comp_field[c]} may have coalesced, call do_recoloring() more often")
+        domain_map[sel] = comp_to_id[comp]
+
+        # Fragments without a match get the ID of the nearest matched domain of the field
+        unmatched = sel & (domain_map == -1)
+        if unmatched.any():
+            for k in np.unique(fmap[unmatched]):
+                region = fmap == k
+                matched = region & (domain_map >= 0)
+                if not matched.any():
+                    continue
+                um = unmatched & region
                 _, inds = ndi.distance_transform_edt(~matched, return_indices=True)
-                nearest = domain_map[tuple(inds)]
-                domain_map[unmatched] = nearest[unmatched]
+                domain_map[um] = domain_map[tuple(inds)][um]
         self._domain_map_prev = domain_map
         return domain_map
 
 # =====================================================================================
 
-    def _get_distance_to_mask(self, mask: np.ndarray, band: float) -> np.ndarray:
+    def _get_domain_extents(self, domain_map: np.ndarray) -> Dict[int, list]:
         """
-        Unsigned distance to a mask (zero inside), exact within `band`, honoring periodic axes.
+        Extent of every domain along every axis.
+
+        Returns a dictionary from domain ID to a list with the first index and
+        the length of the domain's extent along each axis. On a periodic axis
+        the shorter of the extents seen from the grid and from the grid
+        shifted by half its length is used, so a domain that crosses the
+        boundary gets a short extent that wraps around.
         """
-        pads = self._get_pad_width(band)
-        m = np.pad(mask, pads, mode='wrap') if any(p[0] for p in pads) else mask
-        if not m.any():
-            return np.full(mask.shape, np.inf)
-        d = ndi.distance_transform_edt(~m, sampling=self._ddiv)
-        return self._crop(d, pads)
+        nd = self._ndim
+        lab = torch.as_tensor(np.asarray(domain_map), device=self._device).reshape(-1).to(torch.int64) + 1
+        size = int(lab.max()) + 1                  # background -1 becomes 0
+        present = torch.bincount(lab, minlength=size) > 0
+        present[0] = False
+        ids = torch.nonzero(present).reshape(-1)
+        starts, lengths = [], []
+        for a in range(nd):
+            n = int(domain_map.shape[a])
+            view = [1] * nd
+            view[a] = n
+            coord = torch.arange(n, device=self._device).reshape(view).expand(domain_map.shape).reshape(-1)
+
+            def extent(c):
+                lo = torch.full((size,), n, dtype=torch.int64, device=self._device).scatter_reduce_(0, lab, c, 'amin')
+                hi = torch.full((size,), -1, dtype=torch.int64, device=self._device).scatter_reduce_(0, lab, c, 'amax')
+                return lo[ids], (hi - lo + 1)[ids]
+
+            lo, length = extent(coord)
+            if self._bc[a] == 'PERIODIC':
+                shift = n // 2
+                lo2, length2 = extent((coord + shift) % n)
+                shorter = length2 < length
+                lo = torch.where(shorter, (lo2 - shift) % n, lo)
+                length = torch.where(shorter, length2, length)
+            del coord
+            starts.append(lo.cpu().numpy())
+            lengths.append(length.cpu().numpy())
+        extents = {int(i) - 1: [(int(starts[a][k]), int(lengths[a][k])) for a in range(nd)]
+                   for k, i in enumerate(ids.cpu().numpy())}
+        return extents
+
+    def _get_domain_window(self, extent: list, margin: int) -> tuple:
+        """
+        Index window around a domain, `margin` cells beyond its extent along every axis.
+
+        `extent` holds per axis the first index and the length of the domain's
+        extent (see `_get_domain_extents`). Returns per axis the grid indices of
+        the window (wrapped on periodic axes) and the slice of the window that
+        maps one to one onto the grid. On a periodic axis that the window would
+        cover entirely, the window holds the whole axis plus `margin` wrapped
+        cells on each side.
+        """
+        idx, keep = [], []
+        for a in range(self._ndim):
+            n = int(self._ndiv[a])
+            lo, length = int(extent[a][0]), int(extent[a][1])
+            if self._bc[a] == 'PERIODIC':
+                if length + 2 * margin >= n:
+                    idx.append(np.arange(-margin, n + margin) % n)
+                    keep.append(slice(margin, margin + n))
+                else:
+                    idx.append(np.arange(lo - margin, lo + length + margin) % n)
+                    keep.append(slice(None))
+            else:
+                idx.append(np.arange(max(lo - margin, 0), min(lo + length - 1 + margin, n - 1) + 1))
+                keep.append(slice(None))
+        return idx, keep
 
 # =====================================================================================
 
-    def _move_domain(self, domain_index: int, new_field: int, domain_map: np.ndarray, band: float) -> None:
+    def _append_field(self, value: float) -> None:
+        """
+        Add one mobile level set field with the constant `value`.
+
+        The fields are held in one tensor, so a new field means a new tensor.
+        On a GPU without room for the old and the new tensor at the same time,
+        the old fields are first moved to host memory, which keeps the device
+        memory at the size of the new tensor.
+        """
+        n, shape = self._phi_d.shape[0], self._phi_d.shape[1:]
+        need = (n + 1) * self._phi_d[0].numel() * self._phi_d.element_size()
+        via_host = False
+        if self._device.type == 'cuda':
+            free = torch.cuda.mem_get_info(self._device)[0]
+            free += torch.cuda.memory_reserved(self._device) - torch.cuda.memory_allocated(self._device)
+            via_host = need > 0.8 * free
+        old = self._phi_d.cpu() if via_host else self._phi_d
+        self._phi_d = None
+        phi = torch.empty((n + 1, *shape), dtype=old.dtype, device=self._device)
+        phi[:n].copy_(old)
+        phi[n].fill_(value)
+        del old
+        self._phi_d = phi
+        self._field_mobile = np.append(self._field_mobile, True)
+
+# =====================================================================================
+
+    def _move_domain(self, domain_index: int, new_field: int, domain_map: np.ndarray, band: float,
+                     extent: Optional[list] = None) -> None:
         """
         Move one domain from its current field to another field.
 
@@ -1820,36 +2500,55 @@ class setup_simulation(setup_io):
         In the old field, the points closer to the moved domain get the signed
         distance from the masks of the remaining domains of that field. Both
         fields should be reinitialized afterwards.
+
+        Only a window around the domain is processed. It reaches twice the
+        distance of interest beyond the domain, so that the distances to the
+        other domains of the field are exact wherever they are used. The
+        extent of the domain (see `_get_domain_extents`) is computed from the
+        map if it is not given.
         """
         d_id = self._domain_ids[domain_index]
         old_field = int(self._domain_field[domain_index])
-        mask = domain_map == d_id
-        others = np.isin(domain_map, self._domain_ids[(self._domain_field == old_field) & (self._domain_ids != d_id)])
+        if extent is None:
+            extent = self._get_domain_extents(np.where(domain_map == d_id, d_id, -1))[int(d_id)]
         h = float(np.max(self._ddiv))
         half = 0.5 * float(np.min(self._ddiv))
         reach = band + 2.0 * h
-        dist = self._get_distance_to_mask(mask, reach)
+        margin = int(np.ceil(2.0 * reach / float(np.min(self._ddiv))))
+        idx, keep = self._get_domain_window(extent, margin)
+        window = np.ix_(*idx)
+        sub_map = domain_map[window]
+        sub_mask = sub_map == d_id
+        others_ids = self._domain_ids[(self._domain_field == old_field) & (self._domain_ids != d_id)]
+        sub_others = np.isin(sub_map, others_ids)
+        dist = ndi.distance_transform_edt(~sub_mask, sampling=self._ddiv)
         region = dist <= band + h
-        if others.any():
-            dist_others = self._get_distance_to_mask(others, reach)
+        if sub_others.any():
+            dist_others = ndi.distance_transform_edt(~sub_others, sampling=self._ddiv)
         else:
-            dist_others = np.full(mask.shape, np.inf)
+            dist_others = np.full(sub_mask.shape, np.inf)
         closer = region & (dist < dist_others)
+        # Keep the part of the window that maps one to one onto the grid
+        kp = tuple(keep)
+        dist, dist_others, region, closer = dist[kp], dist_others[kp], region[kp], closer[kp]
+        grid_idx = [i[k] for i, k in zip(idx, keep)]
         if new_field >= self._phi_d.shape[0]:
-            fill = torch.full((1, *self._phi_d.shape[1:]), -band, dtype=self._dtype_gpu, device=self._device)
-            self._phi_d = torch.cat([self._phi_d, fill], dim=0).contiguous()
-            self._field_mobile = np.append(self._field_mobile, True)
+            self._append_field(-band)
         self._pinned_values = None
         self._junction_weights = None
         self._invalidate_stored_maps()
-        old_vals = self._phi_d[old_field]
+        nd = self._ndim
+        I = tuple(torch.as_tensor(g, device=self._device).reshape([-1 if b == a else 1 for b in range(nd)])
+                  for a, g in enumerate(grid_idx))
+        old_vals = self._phi_d[old_field][I]
+        new_vals = self._phi_d[new_field][I]
         closer_d = torch.as_tensor(closer, device=self._device)
         region_d = torch.as_tensor(region, device=self._device)
         fallback = self.to_device(np.clip(-(dist - half), -band, band))
         values = torch.where(closer_d, old_vals, fallback)
-        self._phi_d[new_field] = torch.where(region_d, torch.maximum(self._phi_d[new_field], values), self._phi_d[new_field])
+        self._phi_d[new_field][I] = torch.where(region_d, torch.maximum(new_vals, values), new_vals)
         old_fill = self.to_device(np.clip(-(dist_others - half), -band, band))
-        self._phi_d[old_field] = torch.where(closer_d, old_fill, old_vals)
+        self._phi_d[old_field][I] = torch.where(closer_d, old_fill, old_vals)
         self._domain_field[domain_index] = new_field
 
 # =====================================================================================
@@ -1896,7 +2595,9 @@ class setup_simulation(setup_io):
             tstart = time.time()
 
         domain_map = self.get_domain_map()
-        present_ids, volumes = np.unique(domain_map[domain_map >= 0], return_counts=True)
+        counts = np.bincount(domain_map.ravel() + 1)[1:]
+        present_ids = np.flatnonzero(counts)
+        volumes = counts[present_ids]
         index_of = {int(d): i for i, d in enumerate(self._domain_ids)}
         vol = {int(d): int(v) for d, v in zip(present_ids, volumes)}
 
@@ -1928,6 +2629,7 @@ class setup_simulation(setup_io):
         band = self._get_band_distance()
         if band is None:
             band = 6.0 * float(np.max(self._ddiv))
+        extents = self._get_domain_extents(domain_map)
         moved = 0
         changed_fields = set()
         for i in range(n):
@@ -1940,7 +2642,8 @@ class setup_simulation(setup_io):
                 mobile_fields = [k for k in np.flatnonzero(self._field_mobile) if k != field_of(m)]
                 target = next((int(k) for k in mobile_fields if k not in busy), self._phi_d.shape[0])
                 changed_fields.update([field_of(m), target])
-                self._move_domain(index_of[int(present_ids[m])], target, domain_map, band)
+                self._move_domain(index_of[int(present_ids[m])], target, domain_map, band,
+                                  extent=extents[int(present_ids[m])])
                 moved += 1
         if moved and reinitialize:
             self.do_reinitialization(fields=sorted(changed_fields))
