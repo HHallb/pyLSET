@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.0.1 (27 November 2026)
+
+First release. The changes since the first code skeleton of 24 November 2026 come first, then the skeleton itself.
 
 ### Added
 
@@ -54,11 +56,9 @@
 - `get_misorientation_angle()` failed for 2D orientations with its default `symmetry='cubic'`. In 2D, 'cubic' now means the 4-fold symmetry of a square lattice.
 - The subcell interface position in the 'PDE' reinitialization is now found with the cancellation free form of the quadratic root. In single precision, rounding noise in the second difference of nearly flat level sets selected the quadratic branch, whose roots then lost their accuracy, and the first reinitialization could move a flat interface by up to half a grid spacing.
 
-## 0.0.1 (24 November 2026)
+### First code skeleton (24 November 2026)
 
-First code skeleton.
-
-### Added
+#### Added
 
 - Class chain `setup_grid` → `setup_base` → `setup_pre` → `setup_io` → `setup_simulation`, structured as in pyPFC, and a placeholder `setup_mesh` for the planned finite element option.
 - 2D and 3D grids with periodic or mirror boundary conditions per axis, and finite difference operators that honor them.
@@ -76,7 +76,7 @@ First code skeleton.
 - VTK output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`), and pyLSET HDF5 save and load.
 - Unit tests (32), run on CPU and GPU in double and single precision, and the example notebook `ex01_basic_2d.ipynb`.
 
-### Known limitations
+#### Known limitations
 
 - The interaction correction must be applied to reinitialized fields. The recommended loop reinitializes, corrects and reinitializes every 10 to 20 steps.
 - Junction angles with unequal interface energies are only reproduced with the 'Source' correction and junction weights (see Unreleased). The projections 'MBO' and 'Losasso' and the 'Lagrange' correction give angles close to those of equal energies.

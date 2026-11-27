@@ -58,7 +58,7 @@ jobs:
         run: |
           python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu dist/*.whl
           cd "$RUNNER_TEMP"
-          python -c "import pylset, pylset_base, pylset_grid, pylset_io, pylset_pre; print('pylset imported from', pylset.__file__)"
+          python -c "import pylset, pylset_base, pylset_grid, pylset_io, pylset_mesh, pylset_pre; print('pylset imported from', pylset.__file__)"
 
       - uses: actions/upload-artifact@v4
         with:
