@@ -1,3 +1,5 @@
+![pyLSET logo](images/pyLSET_logo_transparent.png)
+
 # Examples
 
 The folder `examples` holds Jupyter notebooks of increasing complexity.

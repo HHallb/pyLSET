@@ -10,13 +10,13 @@ pip install -e .
 
 Optional dependencies are available as extras.
 
-| Extra | Packages | Purpose |
-|---|---|---|
-| `fmm` | scikit-fmm | The 'FMM' method for `do_sdf()` and `do_reinitialization()` |
-| `mesh` | gmsh | `mesh_domain()`, meshing of domain interiors for visualization |
-| `edt` | edt | A faster multilabel Euclidean distance transform for the 'EDT' method |
-| `test` | pytest | Running the tests with pytest |
-| `docs` | mkdocs, mkdocs-material, mkdocstrings, mkdocs-jupyter | Building this documentation |
+| Extra  | Packages                                              | Purpose                                                               |
+| ------ | ----------------------------------------------------- | --------------------------------------------------------------------- |
+| `fmm`  | scikit-fmm                                            | The 'FMM' method for `do_sdf()` and `do_reinitialization()`           |
+| `mesh` | gmsh                                                  | `mesh_domain()`, meshing of domain interiors for visualization        |
+| `edt`  | edt                                                   | A faster multilabel Euclidean distance transform for the 'EDT' method |
+| `test` | pytest                                                | Running the tests with pytest                                         |
+| `docs` | mkdocs, mkdocs-material, mkdocstrings, mkdocs-jupyter | Building this documentation                                           |
 
 For example, `pip install -e ".[fmm,edt]"`.
 
