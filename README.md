@@ -1,3 +1,8 @@
+![PyPI](https://img.shields.io/pypi/v/pypfc)
+![License](https://img.shields.io/github/license/HHallb/pyLSET)
+
+![pyLSET logo](https://github.com/HHallb/pyLSET/raw/main/docs/images/pyLSET_logo_transparent.png)
+
 # pyLSET: A Python Package for Level Set Simulations
 
 ![polycrystal](https://github.com/HHallb/pyLSET/raw/main/docs/images/pylset_3d_polycrystal.png)
