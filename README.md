@@ -25,8 +25,6 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - CPU or GPU execution and selectable floating point precision.
 - Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for post-processing in software handling VTK-formatted files, and a pyLSET HDF5 format.
 
-# 
-
 ## Installation
 
 From the repository folder:
