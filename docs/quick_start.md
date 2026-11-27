@@ -2,7 +2,7 @@
 
 # Quick Start
 
-The following script generates a 2D Voronoi polycrystal, builds signed distance fields for its grains and evolves it by curvature driven grain growth.
+The following script generates a 2D Voronoi polycrystal, builds signed distance fields for its grains and evolves it by curvature-driven grain growth.
 
 ```python
 import pylset

@@ -6,7 +6,7 @@
 
 # Overview
 
-pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. It runs on CPUs or GPUs through PyTorch.
+pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. pyLSET runs on CPUs or GPUs through PyTorch. pyLSET is the level set sibling of the Python-based phase field crystal code [pyPFC]([GitHub - HHallb/pyPFC: pyPFC: An Open-Source Python Package for Phase Field Crystal Simulations · GitHub](https://github.com/HHallb/pyPFC)).
 
 ## The level set representation
 
@@ -25,7 +25,7 @@ which reduces to $\partial_t\phi = \mu\gamma\Delta\phi$ while $\phi$ is a signed
 A time step in pyLSET consists of three calls.
 
 1. `do_step_update()` evolves all mobile level sets, every step.
-2. Every 10 to 20 steps, `do_reinitialization()` restores the signed distance property, `do_interaction_correction()` removes voids and overlaps between neighboring level sets and `do_reinitialization()` is called again. With coloring, `do_recoloring()` and, with property functions, `do_property_update()` are called at the same interval.
+2. Ran at some user-chosen intervals, typically every 10th or 20th step, `do_reinitialization()` restores the signed distance property, `do_interaction_correction()` removes voids and overlaps between neighboring level sets and `do_reinitialization()` is called again. With coloring, `do_recoloring()` and, with property functions, `do_property_update()` are called at the same interval.
 
 ## Further reading
 

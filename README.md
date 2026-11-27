@@ -7,7 +7,7 @@
 
 ![polycrystal](https://github.com/HHallb/pyLSET/raw/main/docs/images/pylset_3d_polycrystal.png)
 
-pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. It runs on CPUs or GPUs through PyTorch.
+pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. It runs on CPUs or GPUs through PyTorch. pyLSET is the level set sibling of the Python-based phase field crystal code [pyPFC]([GitHub - HHallb/pyPFC: pyPFC: An Open-Source Python Package for Phase Field Crystal Simulations · GitHub](https://github.com/HHallb/pyPFC)).
 
 ## Features
 
@@ -23,14 +23,9 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - Advection of the interfaces by a prescribed velocity field, given as arrays or as a function of position and time, with first order upwind, second order ENO or fifth order WENO differences (with the weights of Jiang and Peng or, by default, of Borges et al.).
 - A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a Neumann contact condition (zero normal derivative, so that interfaces meet immobile surfaces at 90 degrees) or a Dirichlet contact condition (interfaces pinned where they meet immobile surfaces).
 - CPU or GPU execution and selectable floating point precision.
-- Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for ParaView, and a pyLSET HDF5 format.
+- Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for post-processing in software handling VTK-formatted files, and a pyLSET HDF5 format.
 
-## Planned
-
-- Validation of junctions with unequal energies in 3D and in polycrystals, inclination dependence in 3D and contact angles other than 90 degrees.
-- A semi implicit or spectral option for curvature flow.
-- Sparse storage for large 3D data sets.
-- A finite element discretization (`pylset_mesh.py`).
+# 
 
 ## Installation
 
