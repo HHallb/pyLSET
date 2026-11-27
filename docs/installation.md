@@ -1,3 +1,5 @@
+![pyLSET logo](images/pyLSET_logo_transparent.png)
+
 # Installation
 
 pyLSET requires Python 3.11 to 3.13 and the packages NumPy, SciPy, PyTorch, h5py, vtk and scikit-image.

@@ -4,7 +4,7 @@
 
 ![polycrystal](images/pylset_3d_polycrystal.png)
 
-# pyLSET
+# Overview
 
 pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. It runs on CPUs or GPUs through PyTorch.
 
