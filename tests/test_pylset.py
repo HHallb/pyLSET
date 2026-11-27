@@ -25,6 +25,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import pylset
 
 try:
+    import gmsh  # noqa: F401
+    HAVE_GMSH = True
+except ImportError:
+    HAVE_GMSH = False
+
+try:
     import skfmm  # noqa: F401
     HAVE_SKFMM = True
 except ImportError:
@@ -219,6 +225,30 @@ class test_reinitialization(unittest.TestCase):
             self.skipTest(f'torch.compile not available: {err}')
         tol = 1.0e-10 if TEST_DTYPE == torch.float64 else 1.0e-4
         self.assertLess(np.max(np.abs(compiled - eager)), tol)
+
+    def test_block_reinit_matches_dense(self):
+        # Reinitialization restricted to active blocks gives the dense result inside the band
+        for ndiv, bc in (([64, 64, 64], 'Periodic'), ([128, 96], 'Mirror')):
+            sims = []
+            for block in (None, 8):
+                sim = make_sim([float(n) for n in ndiv], ndiv, use_coloring=True, block_size=block, bc_x=bc)
+                sim._block_max_fraction = 1.0                          # use blocks whatever the fraction
+                sim.set_phi(sim.do_sdf(sim.do_voronoi_labels(30, seed=2)))
+                for _ in range(10):
+                    sim.do_step_update()
+                sims.append(sim)
+            self.assertTrue(torch.equal(sims[0]._phi_d, sims[1]._phi_d))
+            self.assertIsNotNone(sims[1]._get_block_shape())
+            calls = []
+            orig = sims[1]._reinit_pde_blocks
+            sims[1]._reinit_pde_blocks = lambda *a, **k: calls.append(orig(*a, **k)) or calls[-1]
+            for sim in sims:
+                sim.do_reinitialization()
+            self.assertTrue(calls and all(calls))                     # the block path was taken
+            a, b = sims[0].get_phi(), sims[1].get_phi()
+            inside = np.abs(a) < sims[0]._get_band_distance(None) - 2.0
+            self.assertLess(np.abs(a - b)[inside].max(), 1e-5 if TEST_DTYPE == torch.float32 else 1e-6)
+            self.assertLess(np.abs(a - b).max(), 0.01)
 
     def test_reinit_methods(self):
         R, c = 14.2, (32.3, 31.8)
@@ -423,6 +453,40 @@ class test_interface_properties(unittest.TestCase):
         self.assertLess(float(m[0]), 0.01)
         self.assertGreater(float(m[1]), 0.999)
 
+    def test_disorientation(self):
+        # Angle and axis against a brute force search over both crystal symmetries and the switching symmetry
+        sim = make_sim([8.0, 8.0, 8.0], [8, 8, 8])
+        S = sim.get_cubic_symmetry_operators()
+        rng = np.random.default_rng(4)
+        q = rng.normal(size=(40, 4)); q /= np.linalg.norm(q, axis=1, keepdims=True)
+        w, x, y, z = q.T
+        g = np.stack([np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+                      np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+                      np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], 1)
+        ga, gb = g[:20], g[20:]
+        theta, axis = sim.get_disorientation(ga, gb)
+        self.assertLess(np.abs(theta - sim.get_misorientation_angle(ga, gb)).max(), 1e-12)
+        for i in range(20):
+            D = ga[i] @ gb[i].T
+            cands = np.array([S1 @ X @ S2.T for X in (D, D.T) for S1 in S for S2 in S])
+            tr = np.trace(cands, axis1=1, axis2=2)
+            self.assertAlmostEqual(theta[i], np.arccos((tr.max() - 1) / 2), places=10)
+            best = cands[tr > tr.max() - 1e-9]
+            ax = np.stack([best[:, 2, 1] - best[:, 1, 2], best[:, 0, 2] - best[:, 2, 0], best[:, 1, 0] - best[:, 0, 1]], 1)
+            ax /= np.linalg.norm(ax, axis=1, keepdims=True)
+            self.assertLess(np.abs(ax - axis[i]).max(axis=1).min(), 1e-9)     # the axis is one of the equivalents
+        self.assertTrue(np.all(axis[:, 0] >= axis[:, 1]) and np.all(axis[:, 1] >= axis[:, 2]) and np.all(axis[:, 2] >= 0))
+        # Coherent twin, and the crystal to lab convention
+        c, s = 0.5, np.sqrt(3) / 2
+        n = np.ones(3) / np.sqrt(3)
+        K = np.array([[0, -n[2], n[1]], [n[2], 0, -n[0]], [-n[1], n[0], 0]])
+        twin = np.eye(3) + s * K + (1 - c) * K @ K
+        t, a = sim.get_disorientation(np.eye(3)[None], twin[None])
+        self.assertAlmostEqual(float(np.degrees(t[0])), 60.0, places=8)
+        self.assertLess(np.abs(a[0] - n).max(), 1e-9)
+        t2 = sim.get_misorientation_angle(np.swapaxes(ga, 1, 2), np.swapaxes(gb, 1, 2), convention='crystal_to_lab')
+        self.assertLess(np.abs(t2 - theta).max(), 1e-12)
+
     def test_neighbor_identification(self):
         sim = make_sim([64.0, 64.0], [64, 64], use_coloring=True)
         labels = sim.do_voronoi_labels(25, seed=5)
@@ -457,6 +521,91 @@ class test_interface_properties(unittest.TestCase):
             dist = np.sqrt(sum((d[a] * h[a]) ** 2 for a in range(len(ndiv))))
             self.assertLess(np.mean(dist > exact + 1e-9), 0.005)
             self.assertLess(np.max(dist - exact), 0.35 * h.max())
+
+    def test_boundary_frames(self):
+        # Orientations of two grains in the boundary frame, as taken by GB5DOF and uGBE
+        sim = make_sim([8.0, 8.0, 8.0], [8, 8, 8])
+        rng = np.random.default_rng(7)
+        def rotations(m):
+            q = rng.normal(size=(m, 4)); q /= np.linalg.norm(q, axis=1, keepdims=True)
+            w, x, y, z = q.T
+            return np.stack([np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+                             np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+                             np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], 1)
+        m = 200
+        ga, gb = rotations(m), rotations(m)
+        n = rng.normal(size=(m, 3)); n /= np.linalg.norm(n, axis=1, keepdims=True)
+        P, Q = sim.get_boundary_frame_matrices(ga, gb, n)
+        eye = np.broadcast_to(np.eye(3), P.shape)
+        self.assertLess(np.abs(P @ np.swapaxes(P, 1, 2) - eye).max(), 1e-12)
+        self.assertLess(np.abs(np.linalg.det(Q) - 1.0).max(), 1e-12)
+        # The first row of P (Q) is the normal in the frame of crystal a (b)
+        self.assertLess(np.abs(P[:, 0, :] - np.einsum('nij,nj->ni', ga, n)).max(), 1e-12)
+        self.assertLess(np.abs(Q[:, 0, :] - np.einsum('nij,nj->ni', gb, n)).max(), 1e-12)
+        # A model of the boundary must not change with a rotation of the lab frame
+        def model(P, Q):
+            return np.sum(P[:, 0, :] ** 4, axis=1) + 0.5 * np.sum(Q[:, 0, :] ** 4, axis=1) + 0.1 * np.einsum('nji,nji->n', P, Q)
+        R = rotations(1)[0]
+        P2, Q2 = sim.get_boundary_frame_matrices(ga @ R.T, gb @ R.T, n @ R.T)
+        self.assertLess(np.abs(model(P2, Q2) - model(P, Q)).max(), 1e-12)
+        # Torch and numpy agree
+        Pt, Qt = sim.get_boundary_frame_matrices(torch.as_tensor(ga), torch.as_tensor(gb), torch.as_tensor(n))
+        self.assertLess(max(np.abs(Pt.numpy() - P).max(), np.abs(Qt.numpy() - Q).max()), 1e-12)
+        # Lookup by domain ID, and the crystal to lab convention
+        sim.set_phi(sim.do_sdf(np.repeat(np.arange(4), 128).reshape(8, 8, 8)))
+        g4 = rotations(4)
+        sim.set_domain_orientations(np.swapaxes(g4, 1, 2), convention='crystal_to_lab')
+        self.assertLess(np.abs(sim.get_domain_orientations() - g4).max(), 1e-15)
+        ids_a, ids_b = np.array([0, 1, 3]), np.array([2, 0, 1])
+        Pd, Qd = sim.get_boundary_frames(ids_a, ids_b, n[:3])
+        Pd_t, _ = sim.get_boundary_frames(torch.as_tensor(ids_a), torch.as_tensor(ids_b), torch.as_tensor(n[:3]))
+        self.assertLess(np.abs(Pd[:, 0, :] - np.einsum('nij,nj->ni', g4[ids_a], n[:3])).max(), 1e-12)
+        self.assertLess(np.abs(Pd_t.numpy() - Pd).max(), 1e-12)
+        with self.assertRaises(ValueError):
+            sim.set_domain_orientations(2.0 * g4)
+
+    def test_symmetric_interface_normal(self):
+        # The normal at interface points is that of phi_a - phi_b, the same from both sides
+        sim = make_sim([64.0, 64.0], [64, 64])
+        c = np.array([32.3, 31.6])
+        sim.do_sdf(sim.do_sphere_labels(18.0, center=c))              # registers the two domains
+        x, y = sim.get_meshgrid()
+        d = 18.0 - np.hypot(x - c[0], y - c[1])                       # exact signed distance
+        sim.set_phi(np.stack([d, -d])[sim.get_domain_field()])
+        nb = sim.get_interface_neighbors()
+        pts = np.stack([x.reshape(-1)[nb['index']], y.reshape(-1)[nb['index']]], axis=1) - c
+        radial = pts / np.linalg.norm(pts, axis=1, keepdims=True)
+        sign = np.where(nb['domain_a'] == 1, 1.0, -1.0)[:, None]        # from the disk outward, or inward
+        err = np.linalg.norm(nb['normal'] - sign * radial, axis=1)
+        self.assertLess(err.max(), 0.02)
+
+    def test_energy_function_on_device(self):
+        # A function called with device tensors gives the same fields as with numpy arrays
+        sim = make_sim([24.0, 24.0, 24.0], [24, 24, 24])
+        labels = sim.do_voronoi_labels(6, seed=2)
+        sim.set_phi(sim.do_sdf(labels))
+        rng = np.random.default_rng(1)
+        q = rng.normal(size=(6, 4)); q /= np.linalg.norm(q, axis=1, keepdims=True)
+        w, x, y, z = q.T
+        g = np.stack([np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+                      np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+                      np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], 1)
+        sim.set_domain_orientations(g)
+        def energy_np(a, b, n):
+            P, Q = sim.get_boundary_frames(a, b, n)
+            return 0.8 + 0.1 * np.sum(P[:, 0, :] ** 4 + Q[:, 0, :] ** 4, axis=1)
+        def energy_t(a, b, n):
+            self.assertIsInstance(a, torch.Tensor)
+            self.assertEqual(n.device.type, sim.get_device().type)
+            P, Q = sim.get_boundary_frames(a, b, n)
+            return 0.8 + 0.1 * torch.sum(P[:, 0, :] ** 4 + Q[:, 0, :] ** 4, dim=1)
+        sim.set_interface_energy(energy_np)
+        sim.do_property_update()
+        e_np = sim.get_interface_energy().copy()
+        sim.set_interface_energy(energy_t, on_device=True)
+        sim.do_property_update()
+        self.assertLess(np.abs(sim.get_interface_energy() - e_np).max(), 1e-12)
+        self.assertGreater(e_np.max() - e_np.min(), 0.01)
 
     def test_pair_energy_function(self):
         # An energy of 2 given as a function of the grain pair doubles the area rate
@@ -760,6 +909,21 @@ class test_coloring(unittest.TestCase):
         self.assertEqual(sim.do_recoloring(separation=2), 0)
         self.assertTrue(np.array_equal(sim.get_phi(), phi_before))
 
+    def test_coloring_around_immobile_domains(self):
+        # Grains along an immobile ring may share fields, grains facing each other across a thin
+        # immobile plate may not, across a thick one they may
+        sim = make_sim([96.0, 96.0], [96, 96], bc_x='Mirror', bc_y='Mirror', band_width=6)
+        x, y = sim.get_meshgrid()
+        labels = sim.do_voronoi_labels(40, seed=3)
+        labels[(x - 48.0) ** 2 + (y - 48.0) ** 2 >= 40.0 ** 2] = 99
+        ids, field = sim.do_coloring(labels, separation=2, immobile_ids=[99])
+        self.assertLess(int(field[ids != 99].max()) + 1, 14)
+        for width, same in ((2, False), (40, True)):
+            labels = np.where(x < 28.0, 1, 2)
+            labels[(x >= 28.0) & (x < 28.0 + width)] = 3
+            ids, field = sim.do_coloring(labels, separation=2, immobile_ids=[3])
+            self.assertEqual(field[0] == field[1], same)
+
     def test_immobile_gets_own_field(self):
         sim = make_sim([32.0, 32.0], [32, 32])
         labels = sim.do_voronoi_labels(10, seed=4)
@@ -956,6 +1120,63 @@ class test_io(unittest.TestCase):
             self.assertGreater(poly.GetNumberOfPolys(), 0)
             ids = set(int(poly.GetCellData().GetArray('domain_id').GetValue(i)) for i in range(poly.GetNumberOfCells()))
             self.assertTrue(ids.issubset(set(range(1, 9))))
+
+
+@unittest.skipUnless(HAVE_GMSH, "gmsh is not installed")
+class test_mesh(unittest.TestCase):
+
+    @staticmethod
+    def _measures(mesh):
+        p = mesh['points'][mesh['cells']]
+        e = p[:, 1:] - p[:, :1]
+        if p.shape[2] == 2:
+            return 0.5 * (e[:, 0, 0] * e[:, 1, 1] - e[:, 0, 1] * e[:, 1, 0])
+        return np.einsum('ij,ij->i', e[:, 0], np.cross(e[:, 1], e[:, 2])) / 6.0
+
+    def test_mesh_domain_2d_disc(self):
+        sim = make_sim([64.0, 64.0], [64, 64])
+        x, y = sim.get_meshgrid()
+        r = np.sqrt((x - 32.0) ** 2 + (y - 32.0) ** 2)
+        sim.set_phi(np.stack([r - 15.0, 15.0 - r]))
+        mesh = sim.mesh_domain()
+        area = np.abs(self._measures(mesh))
+        self.assertEqual(mesh['failed'], [])
+        self.assertEqual(mesh['cells'].shape[1], 3)
+        self.assertTrue(np.allclose(mesh['points'].min(axis=0), 0.0, atol=1e-9))
+        self.assertTrue(np.allclose(mesh['points'].max(axis=0), 64.0, atol=1e-9))
+        disc = area[mesh['domain_id'] == 2]
+        self.assertAlmostEqual(disc.sum() / (np.pi * 15.0 ** 2), 1.0, delta=0.005)
+        self.assertAlmostEqual(area[mesh['domain_id'] == 1].sum() / (64.0 ** 2 - np.pi * 15.0 ** 2), 1.0, delta=0.005)
+        self.assertGreater(disc.max(), 4 * disc.min())            # graded, coarser inside
+        only = sim.mesh_domain(2)
+        self.assertEqual(set(np.unique(only['domain_id'])), {2})
+        with self.assertRaises(ValueError):
+            sim.mesh_domain([5])
+
+    def test_mesh_domain_3d_colored(self):
+        import vtk
+        sim = make_sim([24.0, 24.0, 24.0], [24, 24, 24], use_coloring=True)
+        labels = sim.do_voronoi_labels(8, seed=2)
+        sim.set_phi(sim.do_sdf(labels))
+        mesh = sim.mesh_domain(n_workers=2)
+        vol = self._measures(mesh)
+        self.assertEqual(mesh['failed'], [])
+        self.assertTrue(np.all(vol > 0))
+        self.assertEqual(set(np.unique(mesh['domain_id'])), set(range(1, 9)))
+        per = np.bincount(mesh['domain_id'], weights=vol, minlength=9)[1:]
+        ref = np.bincount(labels.ravel(), minlength=9)[1:]
+        self.assertLess(np.max(np.abs(per - ref) / ref), 0.05)
+        self.assertGreater(vol.sum() / 24.0 ** 3, 0.97)          # small gaps at junctions only
+        with tempfile.TemporaryDirectory() as tmp:
+            fn = os.path.join(tmp, 'mesh')
+            sim.write_vtk_mesh(fn, mesh)
+            reader = vtk.vtkXMLUnstructuredGridReader()
+            reader.SetFileName(fn + '.vtu')
+            reader.Update()
+            grid = reader.GetOutput()
+            self.assertEqual(grid.GetNumberOfCells(), len(mesh['cells']))
+            self.assertEqual(grid.GetCellType(0), vtk.VTK_TETRA)
+            self.assertIsNotNone(grid.GetCellData().GetArray('domain_id'))
 
 
 if __name__ == '__main__':

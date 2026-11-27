@@ -284,6 +284,95 @@ class setup_pre(setup_base):
 
 # =====================================================================================
 
+    def _get_pairs_across_immobile(self, labels: np.ndarray, immobile_ids: np.ndarray, distance: float) -> np.ndarray:
+        """
+        Pairs of mobile labels that face each other across an immobile region.
+
+        Every point of the immobile region gets the label of the nearest mobile
+        point. Two labels form a pair where their parts of the immobile region
+        meet at points within `distance` of both, as on the two sides of a thin
+        immobile plate. Returns pairs `(a, b)` with `a < b`.
+        """
+        labels = np.asarray(labels)
+        imm = np.isin(labels, immobile_ids)
+        mob = (labels >= 0) & ~imm
+        if not imm.any() or not mob.any():
+            return np.zeros((0, 2), dtype=np.int64)
+        dist, idx = ndi.distance_transform_edt(~mob, sampling=self._ddiv, return_indices=True)
+        near = labels[tuple(idx)]
+        close = imm & (dist <= distance)
+        pairs = []
+        for a in range(labels.ndim):
+            sl0 = [slice(None)] * labels.ndim
+            sl1 = [slice(None)] * labels.ndim
+            sl0[a], sl1[a] = slice(0, -1), slice(1, None)
+            sl0, sl1 = tuple(sl0), tuple(sl1)
+            m = close[sl0] & close[sl1] & (near[sl0] != near[sl1])
+            if m.any():
+                x, y = near[sl0][m].astype(np.int64), near[sl1][m].astype(np.int64)
+                pairs.append(np.unique(np.stack([np.minimum(x, y), np.maximum(x, y)], axis=1), axis=0))
+        if not pairs:
+            return np.zeros((0, 2), dtype=np.int64)
+        return np.unique(np.vstack(pairs), axis=0)
+
+# =====================================================================================
+
+    def _get_conflict_graph(self, labels: np.ndarray, domain_ids: np.ndarray, immobile: np.ndarray,
+                            separation: int):
+        """
+        Pairs of domains that may not share a level set field.
+
+        Mobile domains conflict when their distance in the adjacency graph is
+        at most `separation`, counted through mobile domains only, or when they
+        face each other across an immobile region at less than about a band
+        width. Paths through immobile domains are not counted, since every
+        domain touching an immobile domain would otherwise conflict with all
+        others touching it. Immobile domains conflict by their distance in the
+        full adjacency graph. Returns a sparse matrix in list of lists format,
+        indexed like `domain_ids`.
+        """
+        n = domain_ids.size
+        pairs = self.get_label_adjacency(labels)
+        pairs = pairs[np.isin(pairs[:, 0], domain_ids) & np.isin(pairs[:, 1], domain_ids)]
+
+        def matrix(p):
+            if p.shape[0] == 0:
+                return sparse.csr_matrix((n, n), dtype=np.int32)
+            r = np.searchsorted(domain_ids, p[:, 0])
+            c = np.searchsorted(domain_ids, p[:, 1])
+            m = sparse.coo_matrix((np.ones(r.size), (r, c)), shape=(n, n)).tocsr()
+            return ((m + m.T) > 0).astype(np.int32)
+
+        def within(adj):
+            conflict = adj.copy()
+            power = adj.copy()
+            for _ in range(separation - 1):
+                power = ((power @ adj) > 0).astype(np.int32)
+                conflict = ((conflict + power) > 0).astype(np.int32)
+            return conflict
+
+        adj = matrix(pairs)
+        if not immobile.any():
+            conflict = within(adj)
+        else:
+            keep = sparse.diags((~immobile).astype(np.int32))
+            adj_mobile = (keep @ adj @ keep).tocsr()
+            band = self._get_band_distance() if hasattr(self, '_get_band_distance') else None
+            if band is None:
+                band = 6.0 * float(np.max(self._ddiv))
+            across = self._get_pairs_across_immobile(labels, domain_ids[immobile], band + float(np.max(self._ddiv)))
+            across = across[np.isin(across[:, 0], domain_ids) & np.isin(across[:, 1], domain_ids)]
+            adj_mobile = ((adj_mobile + matrix(across)) > 0).astype(np.int32)
+            pick = sparse.diags(immobile.astype(np.int32))
+            conflict = within(adj_mobile) + pick @ within(adj) @ pick
+            conflict = (conflict > 0).astype(np.int32)
+        conflict = sparse.csr_matrix(conflict)
+        conflict.setdiag(0)
+        conflict.eliminate_zeros()
+        return conflict.tolil()
+
+# =====================================================================================
+
     def do_coloring(self, labels: np.ndarray, separation: Optional[int] = None,
                     immobile_ids: Optional[Sequence[int]] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -292,8 +381,11 @@ class setup_pre(setup_base):
         Two domains may share a field only if their distance in the adjacency
         graph exceeds `separation`. With `separation = 1` neighbors get different
         fields, with `separation = 2` also neighbors of neighbors do, and so on.
-        Mobile and immobile domains are colored separately so that they never
-        share a field. Greedy coloring in order of decreasing degree is used.
+        For mobile domains the distance is counted through mobile domains only,
+        and mobile domains that face each other across an immobile region at
+        less than about a band width count as neighbors. Mobile and immobile
+        domains are colored separately so that they never share a field. Greedy
+        coloring in order of decreasing degree is used.
 
         Parameters
         ----------
@@ -314,9 +406,11 @@ class setup_pre(setup_base):
 
         Notes
         -----
-        Dynamic recoloring during the evolution is not implemented yet. Grains
-        sharing a field can therefore coalesce if they come close during a
-        simulation. A larger `separation` delays this.
+        During the evolution, topological changes can bring two domains of the
+        same field close to each other, and they would merge if they came into
+        contact. `do_recoloring()` detects such pairs and moves one of the two
+        domains to another field. Call it at regular intervals. A larger
+        `separation` detects the pairs earlier.
         """
         if separation is None:
             separation = self._coloring_separation
@@ -330,23 +424,7 @@ class setup_pre(setup_base):
                 if d in index_of:
                     immobile[index_of[d]] = True
 
-        # Adjacency matrix and its power for the separation criterion
-        pairs = self.get_label_adjacency(labels)
-        if pairs.shape[0] > 0:
-            rows = np.searchsorted(domain_ids, pairs[:, 0])
-            cols = np.searchsorted(domain_ids, pairs[:, 1])
-            adj = sparse.coo_matrix((np.ones(rows.size), (rows, cols)), shape=(n, n)).tocsr()
-            adj = ((adj + adj.T) > 0).astype(np.int32)
-        else:
-            adj = sparse.csr_matrix((n, n), dtype=np.int32)
-        conflict = adj.copy()
-        power = adj.copy()
-        for _ in range(separation - 1):
-            power = ((power @ adj) > 0).astype(np.int32)
-            conflict = ((conflict + power) > 0).astype(np.int32)
-        conflict.setdiag(0)
-        conflict.eliminate_zeros()
-        conflict = conflict.tolil()
+        conflict = self._get_conflict_graph(labels, domain_ids, immobile, separation)
 
         # Greedy coloring, mobile and immobile domains separately
         domain_field = np.full(n, -1, dtype=np.int64)

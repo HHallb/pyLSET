@@ -15,7 +15,6 @@ from pylset_base import _compile
 
 __version__ = '0.0.1'
 
-_COMPILED_REINIT_UPDATE = None
 
 
 def _reads_argument(fn: Callable, position: int) -> bool:
@@ -80,6 +79,32 @@ def _reinit_update_dense(buf, coef, tps, tms, hs, nd: int, lead: int):
     return coef * (torch.sqrt(acc) - 1.0)
 
 
+def _reinit_step(buf, coef, tps, tms, hs, nd: int, lead: int, in_band):
+    """
+    One pseudo time step update of the PDE reinitialization and the largest change at points
+    inside the band, for the convergence check. The update is applied by the caller, since
+    writing into `buf` here would race with the neighbor reads of the same step.
+    """
+    update = _reinit_update_dense(buf, coef, tps, tms, hs, nd, lead)
+    return update, torch.max(torch.abs(update) * in_band)
+
+
+_COMPILED_REINIT_STEP = None
+
+
+def _halo_fill(flat, dst, src):
+    """Copy `flat[src]` to `flat[dst]`, the ghost cells of a batch of blocks (disjoint from the sources)."""
+    flat[dst] = flat[src]
+
+
+def _apply_update(core, update):
+    core.sub_(update)
+
+
+_COMPILED_HALO_FILL = None
+_COMPILED_APPLY_UPDATE = None
+
+
 class setup_simulation(setup_io):
     """
     Main class for level set simulations of interface networks, for example grain boundaries.
@@ -121,6 +146,7 @@ class setup_simulation(setup_io):
         'use_coloring':          False,
         'coloring_separation':   2,
         'field_batch_size':      'Auto',
+        'block_size':            None,
         'contact_condition':     'Neumann',
         'anisotropy_form':       'Heterogeneous',
         'property_smoothing':    2,
@@ -195,14 +221,19 @@ class setup_simulation(setup_io):
         self._reinit_iterations = cfg['reinit_iterations']
         self._use_compile       = bool(cfg['use_compile'])
         self.set_field_batch_size(cfg['field_batch_size'])
+        self._block_size        = cfg['block_size']
+        self._block_max_fraction = 0.2   # fraction of active blocks above which the dense iteration is used
         self.set_contact_condition(cfg['contact_condition'])
         self.set_correction_method(cfg['correction_method'])
         self._mobility_fn         = None # Callable giving the mobility of an interface
         self._energy_fn           = None # Callable giving the energy of an interface
+        self._mobility_on_device  = False # Call the mobility function with device tensors
+        self._energy_on_device    = False # Call the energy function with device tensors
         self._stiffness_d         = None # Interface stiffness field (2D, 'Stiffness' form)
         self._energy_grad_d       = None # Gradient of the energy field ('Gradient' form)
         self._properties_valid    = True
         self._domain_orientations = None
+        self._domain_orientations_d = None # Device copy of the orientations and domain IDs, for lookups on the device
         self._source_weights      = None # Per domain weights of the source term correction
         self._source_weight_maps  = None
         self._lambda              = 0.0  # Lagrange multiplier of the 'Lagrange' correction
@@ -306,7 +337,8 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def set_interface_mobility(self, interface_mobility: Union[float, np.ndarray, Callable]) -> None:
+    def set_interface_mobility(self, interface_mobility: Union[float, np.ndarray, Callable],
+                               on_device: bool = False) -> None:
         """
         Set the interface mobility.
 
@@ -322,9 +354,16 @@ class setup_simulation(setup_io):
             mobility field is evaluated by `do_property_update()`. A constant
             mobility of zero turns off the curvature motion, for example for
             pure advection by `set_velocity_field()`.
+        on_device : bool, optional
+            Call the function with torch tensors on the computing device
+            (domains as int64, normals in double precision) instead of numpy
+            arrays. It must then return a tensor. This avoids copies to the host
+            for expensive functions, such as batched grain boundary energy
+            models running on a GPU.
         """
         if callable(interface_mobility):
             self._mobility_fn = interface_mobility
+            self._mobility_on_device = bool(on_device)
             self._interface_mobility = 1.0
             self._properties_valid = False
         else:
@@ -347,7 +386,8 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def set_interface_energy(self, interface_energy: Union[float, np.ndarray, Callable]) -> None:
+    def set_interface_energy(self, interface_energy: Union[float, np.ndarray, Callable],
+                             on_device: bool = False) -> None:
         """
         Set the interface energy.
 
@@ -357,12 +397,18 @@ class setup_simulation(setup_io):
             A constant energy, a field of local values, or a function
             `f(domain_a, domain_b, normal)` as described in
             `set_interface_mobility()`. A dependence on `normal` gives an
-            inclination dependent energy.
+            inclination dependent energy. For grain boundary energy models that
+            take the orientations of the two grains in the boundary frame, such
+            as GB5DOF, see `get_boundary_frames()`.
+        on_device : bool, optional
+            Call the function with torch tensors on the computing device, see
+            `set_interface_mobility()`.
         """
         self._energy_grad_d = None
         self._stiffness_d = None
         if callable(interface_energy):
             self._energy_fn = interface_energy
+            self._energy_on_device = bool(on_device)
             self._interface_energy = 1.0
             self._properties_valid = False
         else:
@@ -662,9 +708,18 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def set_domain_orientations(self, orientations: Union[np.ndarray, Dict[int, Any]]) -> None:
+    def set_domain_orientations(self, orientations: Union[np.ndarray, Dict[int, Any]],
+                                convention: str = 'lab_to_crystal') -> None:
         """
         Set the crystal orientation of every domain.
+
+        In 3D, pyLSET stores orientation matrices `g` in the convention of
+        texture analysis (Bunge), which transform lab (sample) coordinates into
+        crystal coordinates, `v_crystal = g v_lab`. The rows of `g` are the lab
+        axes expressed in crystal coordinates. Matrices of rotations that take
+        the crystal axes into the lab frame, for example `as_matrix()` of a
+        scipy `Rotation` built from crystal to lab, are the transposes and are
+        accepted with `convention='crystal_to_lab'`.
 
         Parameters
         ----------
@@ -672,13 +727,25 @@ class setup_simulation(setup_io):
             An array in the order of `get_domain_ids()`, with angles (radians) in
             2D or rotation matrices of shape (3, 3) in 3D, or a dict mapping
             domain ID to orientation.
+        convention : str, optional
+            'lab_to_crystal' (default) or 'crystal_to_lab', for 3D matrices.
         """
         if isinstance(orientations, dict):
             orientations = np.array([orientations[int(d)] for d in self._domain_ids], dtype=float)
         orientations = np.asarray(orientations, dtype=float)
         if orientations.shape[0] != self._domain_ids.size:
             raise ValueError(f"Expected {self._domain_ids.size} orientations, got {orientations.shape[0]}")
+        conv = str(convention).lower()
+        if conv not in ('lab_to_crystal', 'crystal_to_lab'):
+            raise ValueError("convention must be 'lab_to_crystal' or 'crystal_to_lab'")
+        if orientations.ndim == 3:
+            if conv == 'crystal_to_lab':
+                orientations = np.swapaxes(orientations, 1, 2).copy()
+            err = np.abs(np.matmul(orientations, np.swapaxes(orientations, 1, 2)) - np.eye(3)).max()
+            if err > 1.0e-6 or np.any(np.linalg.det(orientations) < 0):
+                raise ValueError("Orientations must be proper rotation matrices")
         self._domain_orientations = orientations
+        self._domain_orientations_d = None
         self._properties_valid = False
 
 # =====================================================================================
@@ -689,20 +756,71 @@ class setup_simulation(setup_io):
 
         Parameters
         ----------
-        domain_ids : ndarray of int, optional
-            Domains to look up. Defaults to all domains.
+        domain_ids : ndarray of int or torch.Tensor, optional
+            Domains to look up. Defaults to all domains. With a tensor, the
+            orientations are returned as a tensor on its device, which is what
+            interface functions evaluated on the device need.
 
         Returns
         -------
-        orientations : ndarray
-            Orientations in the order of `domain_ids`.
+        orientations : ndarray or torch.Tensor
+            Orientations in the order of `domain_ids`, angles in 2D and matrices
+            `g` (lab to crystal, see `set_domain_orientations()`) in 3D.
         """
         if self._domain_orientations is None:
             raise RuntimeError("No orientations set, call set_domain_orientations() first")
         if domain_ids is None:
             return self._domain_orientations
+        if isinstance(domain_ids, torch.Tensor):
+            dev = domain_ids.device
+            cache = getattr(self, '_domain_orientations_d', None)
+            if cache is None or cache[0].device != dev:
+                cache = (torch.as_tensor(self._domain_ids, device=dev),
+                         torch.as_tensor(self._domain_orientations, dtype=torch.float64, device=dev))
+                self._domain_orientations_d = cache
+            return cache[1][torch.searchsorted(cache[0], domain_ids.to(cache[0].dtype))]
         idx = np.searchsorted(self._domain_ids, np.asarray(domain_ids))
         return self._domain_orientations[idx]
+
+# =====================================================================================
+
+    def get_boundary_frames(self, domain_a, domain_b, normal):
+        """
+        Orientations of the two domains at interface points in the boundary frame.
+
+        Returns the matrices used by grain boundary energy models such as
+        GB5DOF (Bulatov, Reed and Kumar 2014) for FCC and uGBE for BCC, which
+        take the orientations `P` and `Q` of the two grains as crystal to lab
+        matrices in a frame where the boundary normal is the x axis, so that
+        the first row of `P` is the boundary normal in the crystal frame of the
+        first grain. The frame is found by rotating the lab frame so that
+        `normal` maps to x. The rotation about the normal is arbitrary, which
+        does not change the boundary. A model for the energy of the interfaces
+        can then be given to `set_interface_energy()` as
+
+            def energy(domain_a, domain_b, normal):
+                P, Q = sim.get_boundary_frames(domain_a, domain_b, normal)
+                return gb5dof_batched(P, Q, 'Ni')
+
+        Works with numpy arrays, and with torch tensors on the device for
+        functions set with `on_device=True`. 3D only.
+
+        Parameters
+        ----------
+        domain_a, domain_b : ndarray of int or torch.Tensor, shape (n,)
+            Domains on either side of the interface.
+        normal : ndarray or torch.Tensor, shape (n, 3)
+            Unit normals pointing from `domain_a` into `domain_b`.
+
+        Returns
+        -------
+        P, Q : ndarray or torch.Tensor, shape (n, 3, 3)
+            Crystal to boundary frame matrices of `domain_a` and `domain_b`.
+        """
+        if self._ndim != 3:
+            raise ValueError("get_boundary_frames() is for 3D grids")
+        return self.get_boundary_frame_matrices(self.get_domain_orientations(domain_a),
+                                                self.get_domain_orientations(domain_b), normal)
 
 # =====================================================================================
 
@@ -1256,22 +1374,35 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def _eval_pair_function(self, fn: Callable, a: np.ndarray, b: np.ndarray, n: np.ndarray) -> np.ndarray:
+    def _eval_pair_function(self, fn: Callable, a: np.ndarray, b: np.ndarray, n: np.ndarray,
+                            on_device: bool = False) -> np.ndarray:
         """
         Evaluate an interface energy or mobility function `fn(domain_a, domain_b, normal)`.
 
         If the function never reads its normal argument, it is evaluated once
         for each distinct pair of domains and the values are spread to all
-        points. Otherwise it is evaluated at every point.
+        points. Otherwise it is evaluated at every point. With `on_device`, the
+        function receives torch tensors on the computing device.
         """
         a = np.asarray(a)
         b = np.asarray(b)
+        n = np.asarray(n)
+
+        def call(aa, bb, nn):
+            if on_device:
+                dev = self._device
+                out = fn(torch.as_tensor(aa, dtype=torch.int64, device=dev), torch.as_tensor(bb, dtype=torch.int64, device=dev),
+                         torch.as_tensor(nn, dtype=torch.float64, device=dev))
+                out = out.detach().double().cpu().numpy() if isinstance(out, torch.Tensor) else out
+            else:
+                out = fn(aa, bb, nn)
+            return np.asarray(out, dtype=float) * np.ones(aa.size)
+
         if a.size > 64 and not _reads_argument(fn, 2):
             key = a.astype(np.int64) * (int(max(a.max(), b.max())) + 1) + b
             _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
-            values = np.asarray(fn(a[first], b[first], n[first]), dtype=float) * np.ones(first.size)
-            return values[inverse.reshape(-1)]
-        return np.asarray(fn(a, b, n), dtype=float) * np.ones(a.size)
+            return call(a[first], b[first], n[first])[inverse.reshape(-1)]
+        return call(a, b, n)
 
 # =====================================================================================
 
@@ -1381,7 +1512,7 @@ class setup_simulation(setup_io):
         def pair_energy(r, s):
             n = n_np[:, r] - n_np[:, s]
             n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1.0e-12)
-            return self._eval_pair_function(self._energy_fn, dom[:, r], dom[:, s], n)
+            return self._eval_pair_function(self._energy_fn, dom[:, r], dom[:, s], n, self._energy_on_device)
         g01, g02, g12 = pair_energy(0, 1), pair_energy(0, 2), pair_energy(1, 2)
         e = np.stack([g01 + g02 - g12, g01 + g12 - g02, g02 + g12 - g01], axis=1) / 2.0
         e_mean = np.mean(e, axis=1, keepdims=True)
@@ -1442,7 +1573,10 @@ class setup_simulation(setup_io):
         neighbors : dict
             'index' (flat grid indices), 'domain_a' (domain at the point),
             'domain_b' (domain across the interface) and 'normal' (unit normal
-            pointing from domain_a into domain_b, shape (n, ndim)).
+            pointing from domain_a into domain_b, shape (n, ndim)). The normal is
+            that of `phi_a - phi_b`, computed from the own field and the
+            neighbor field, so that both sides of an interface see the same
+            normal.
         """
         return self._get_interface_neighbors(width)[0]
 
@@ -1486,13 +1620,21 @@ class setup_simulation(setup_io):
             if sel.numel():
                 n_own[sel] = normal_at(k, P[sel])
         best = torch.full((P.numel(),), float('inf'), dtype=self._dtype_gpu, device=dev)
+        n_nb = torch.zeros_like(n_own)
         for k in mob:
             valid = (own != int(k)) & (self._phi_d[k].reshape(-1)[P] > -w)
-            dot = (n_own * normal_at(k, P)).sum(dim=1)
+            n_k = normal_at(k, P)
+            dot = (n_own * n_k).sum(dim=1)
             better = valid & (dot < best)
             neighbor = torch.where(better, int(k), neighbor)
             best = torch.where(better, dot, best)
-        del best, valid, dot, better
+            n_nb = torch.where(better[:, None], n_k, n_nb)
+        del best, valid, dot, better, n_k
+        # Interface normal from both level sets, the normal of phi_a - phi_b, which is the
+        # same seen from either side and better defined near junctions than one normal alone
+        n_sym = n_own - n_nb
+        n_sym = n_sym / torch.clamp(torch.linalg.norm(n_sym, dim=1, keepdim=True), min=1.0e-12)
+        del n_nb
 
         # Domains at the point and across the interface, sampled from the domain map
         # at short steps along the normal
@@ -1506,6 +1648,7 @@ class setup_simulation(setup_io):
         strides = [int(np.prod(shape[a + 1:])) for a in range(self._ndim)]
         coords = [torch.div(P, strides[a], rounding_mode='floor').remainder_(shape[a]) for a in range(self._ndim)]
         n64 = n_own.double()
+        del n_own
         samples = []
         for t in (1.0, 1.5, 2.0, 2.5):
             flat = torch.zeros_like(P)
@@ -1524,7 +1667,7 @@ class setup_simulation(setup_io):
             dom_b = torch.where(hit, dq, dom_b)
         ok = (dom_a >= 0) & (dom_b >= 0)
         return {'index': P[ok].cpu().numpy(), 'domain_a': dom_a[ok].cpu().numpy(), 'domain_b': dom_b[ok].cpu().numpy(),
-                'normal': n64[ok].cpu().numpy()}, dm
+                'normal': n_sym.double()[ok].cpu().numpy()}, dm
 
 # =====================================================================================
 
@@ -1713,10 +1856,11 @@ class setup_simulation(setup_io):
             return
         near = self._get_nearest_map(idx)                # found once, used by every property
         if self._mobility_fn is not None:
-            self._interface_mobility = self._extend_to_grid(near, self._eval_pair_function(self._mobility_fn, a, b, n))
+            self._interface_mobility = self._extend_to_grid(near, self._eval_pair_function(self._mobility_fn, a, b, n, self._mobility_on_device))
         if self._energy_fn is not None:
             self._junction_weights = None
-            gamma = self._eval_pair_function(self._energy_fn, a, b, n)
+            on_dev = self._energy_on_device
+            gamma = self._eval_pair_function(self._energy_fn, a, b, n, on_dev)
             self._interface_energy = self._extend_to_grid(near, gamma)
             self._energy_grad_d = None
             if self._anisotropy_form == 'Stiffness':
@@ -1724,8 +1868,8 @@ class setup_simulation(setup_io):
                 c, s_ = np.cos(dth), np.sin(dth)
                 n_p = np.stack([c * n[:, 0] - s_ * n[:, 1], s_ * n[:, 0] + c * n[:, 1]], axis=1)
                 n_m = np.stack([c * n[:, 0] + s_ * n[:, 1], -s_ * n[:, 0] + c * n[:, 1]], axis=1)
-                stiffness = gamma + (self._eval_pair_function(self._energy_fn, a, b, n_p) - 2.0 * gamma
-                                     + self._eval_pair_function(self._energy_fn, a, b, n_m)) / dth ** 2
+                stiffness = gamma + (self._eval_pair_function(self._energy_fn, a, b, n_p, on_dev) - 2.0 * gamma
+                                     + self._eval_pair_function(self._energy_fn, a, b, n_m, on_dev)) / dth ** 2
                 low = stiffness < 0.05 * gamma
                 if np.any(low):
                     print(f"Warning: negative or small interface stiffness at {int(low.sum())} points was raised to 0.05 gamma (the anisotropy makes the problem ill posed there)")
@@ -1878,15 +2022,16 @@ class setup_simulation(setup_io):
         -----
         Immobile level sets are not changed.
 
-        Every reinitialization moves the zero contour slightly, by an amount of
-        order `h^2 kappa`, while an explicit time step moves it by only about
-        `0.1 h^2 kappa`. Reinitializing after every time step therefore changes
-        the effective mobility by an amount that does not decrease with grid
-        refinement (about 20 percent for a shrinking circle). With the default
-        'Full' curvature form, reinitialization every 10 to 20 steps gives an
-        area shrinkage rate within one percent of the exact value. The
-        'Laplacian' form needs signed distance functions at every step and is
-        therefore more sensitive to this error.
+        Every reinitialization moves the zero contour slightly, while an
+        explicit time step moves it by only about `0.1 h^2 kappa`.
+        Reinitializing after every time step therefore changes the effective
+        mobility. For a shrinking circle of radius 16 grid spacings with the
+        default 'Full' curvature form, the area shrinkage rate was 1.7 percent
+        too high with 'PDE' and 37 percent too high with the first order 'FSM'
+        when reinitializing every step, and 0.2 and 3.4 percent too high when
+        reinitializing every 20 steps. The 'Laplacian' form needs signed
+        distance functions at every step and is more sensitive to this error
+        (2.3 percent with 'PDE' and 15 percent with 'FSM' every 20 steps).
         """
         if self._phi_d is None:
             raise RuntimeError("No level set fields set, call set_phi() first")
@@ -1900,8 +2045,16 @@ class setup_simulation(setup_io):
             # which reduces the number of kernel launches on small grids and bounds the memory
             per_group = max(1, (1 << 22) // int(np.prod(self._ndiv)))
             targets = list(targets)
+            bshape = self._get_block_shape() if band is not None else None
+            if bshape is not None:
+                # Only blocks near the interfaces are iterated, so more fields fit in a group
+                per_group = max(1, (1 << 24) // int(np.prod(self._ndiv)))
             for i in range(0, len(targets), per_group):
                 group = targets[i:i + per_group]
+                if bshape is not None and self._reinit_pde_blocks(group, band, bshape):
+                    for k in group:
+                        self._phi_d[k].clamp_(-band, band)
+                    continue
                 if len(group) == 1:
                     self._phi_d[group[0]] = self._reinit_pde(self._phi_d[group[0]], band)
                 else:
@@ -2003,7 +2156,8 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def _reinit_pde(self, phi0: torch.Tensor, band: Optional[float]) -> torch.Tensor:
+    def _reinit_pde(self, phi0: torch.Tensor, band: Optional[float], buf: Optional[torch.Tensor] = None,
+                    fill=None, chunk: Optional[int] = None) -> torch.Tensor:
         """
         Second order reinitialization with subcell resolution (du Chéné, Min and Gibou 2008).
 
@@ -2022,6 +2176,12 @@ class setup_simulation(setup_io):
         the neighbor values are views and not copies. The subcell distances are
         found once and kept only at the grid links that the interface crosses.
         With `use_compile`, each iteration runs as one compiled function.
+
+        For blocks of fields (see `_reinit_pde_blocks()`), `buf` is a buffer with
+        two ghost layers per block whose interior already holds `phi0`, and
+        `fill(buf)` fills the ghost layers in place of the boundary conditions.
+        With `chunk`, the compiled update is applied to that many blocks at a
+        time, so that it is compiled for one shape only.
         """
         nd = self._ndim
         lead = phi0.dim() - nd
@@ -2033,10 +2193,14 @@ class setup_simulation(setup_io):
             reach = band if band is not None else float(np.max(self._domain_size)) * 0.5
             n_iter = int(np.ceil(reach / dtau)) + 4
 
-        buf = phi0.new_empty(list(phi0.shape[:lead]) + [v + 4 for v in n])
+        if fill is None:
+            def fill(b):
+                self._fill_ghosts(b, lead, 2)
+        if buf is None:
+            buf = phi0.new_empty(list(phi0.shape[:lead]) + [v + 4 for v in n])
         core = buf[tuple([slice(None)] * lead + [slice(2, 2 + v) for v in n])]
         core.copy_(phi0)
-        self._fill_ghosts(buf, lead, 2)
+        fill(buf)
         flat0 = phi0.reshape(-1)
 
         # Subcell crossings: flat index, padded flat index and fraction per axis and direction.
@@ -2070,6 +2234,12 @@ class setup_simulation(setup_io):
 
         step_fn = self._get_compiled_reinit_update() if self._use_compile else None
         if step_fn is not None:
+            band_f = in_band.to(phi0.dtype)
+            global _COMPILED_APPLY_UPDATE
+            if _COMPILED_APPLY_UPDATE is None:
+                _COMPILED_APPLY_UPDATE = torch.compile(_apply_update, dynamic=True)
+            apply_fn = _COMPILED_APPLY_UPDATE
+        if step_fn is not None:
             hs = tuple(float(v) for v in self._ddiv)
             dense = []
             for a in range(nd):
@@ -2080,15 +2250,243 @@ class setup_simulation(setup_io):
             tps, tms = tuple(dense[0::2]), tuple(dense[1::2])
         for it in range(n_iter):
             if step_fn is not None:
+                # Compiled step applied in place, over chunks of blocks when given
+                upd_max = None
+                size = buf.shape[0] if (chunk is None or lead == 0) else chunk
+                for s in range(0, buf.shape[0] if lead > 0 else 1, size):
+                    sl = slice(s, s + size) if lead > 0 else slice(None)
+                    if lead > 0:
+                        u, m = step_fn(buf[sl], coef[sl], tuple(x[sl] for x in tps), tuple(x[sl] for x in tms), hs, nd, lead, band_f[sl])
+                        apply_fn(core[sl], u)
+                    else:
+                        u, m = step_fn(buf, coef, tps, tms, hs, nd, lead, band_f)
+                        apply_fn(core, u)
+                    del u
+                    upd_max = m if upd_max is None else torch.maximum(upd_max, m)
+                fill(buf)
+                if it % 4 == 3 and float(upd_max) < tol:
+                    break
+                continue
+            if step_fn is not None:
                 update = step_fn(buf, coef, tps, tms, hs, nd, lead)
             else:
                 update = self._get_reinit_update(buf, lead, coef, sgn, cross)
             core.sub_(update)
-            self._fill_ghosts(buf, lead, 2)
+            fill(buf)
             # Stop early once the field has converged in the band (checked every 4 iterations)
             if it % 4 == 3 and float(torch.max(torch.abs(update) * in_band)) < tol:
                 break
         return core.clone()
+
+# =====================================================================================
+
+    def _get_block_shape(self) -> Optional[List[int]]:
+        """
+        Block size along each axis for computations restricted to active blocks, or None.
+
+        `block_size` (default None, dense computation) is the preferred edge
+        length. Along each axis the divisor of the grid size closest to it is
+        used. If an axis has no divisor between 4 and 4 times `block_size`, or
+        the grid holds fewer than 8 blocks along every axis, None is returned
+        and the computation stays dense.
+        """
+        b = self._block_size
+        if b is None:
+            return None
+        shape = []
+        for n in self._ndiv:
+            n = int(n)
+            divisors = [d for d in range(4, min(n, 4 * int(b)) + 1) if n % d == 0]
+            if not divisors:
+                return None
+            shape.append(min(divisors, key=lambda d: (abs(d - int(b)), d)))
+        if all(int(n) // s < 8 for n, s in zip(self._ndiv, shape)):
+            return None
+        return shape
+
+# =====================================================================================
+
+    def _get_active_blocks(self, fields: Sequence[int], bshape: List[int], band: float, reach: int = 2) -> torch.Tensor:
+        """
+        Blocks of each field that hold grid points within `reach` cells of a value inside the band.
+
+        Returns a boolean tensor of shape (len(fields), *blocks per axis). The
+        points that are not in an active block hold the clamped values +band or
+        -band, as do the ghost cells of the active blocks taken from them.
+        """
+        nd = self._ndim
+        nb = [int(n) // s for n, s in zip(self._ndiv, bshape)]
+        act = []
+        for k in fields:
+            m = self._phi_d[k].abs() < band
+            for a in range(nd):                                       # dilation by reach cells
+                src = m.clone()
+                for r in range(1, reach + 1):
+                    if self._bc[a] == 'PERIODIC':
+                        m |= torch.roll(src, r, a) | torch.roll(src, -r, a)
+                    else:
+                        n = int(self._ndiv[a])
+                        m.narrow(a, r, n - r).logical_or_(src.narrow(a, 0, n - r))
+                        m.narrow(a, 0, n - r).logical_or_(src.narrow(a, r, n - r))
+            shape = []
+            for a in range(nd):
+                shape += [nb[a], bshape[a]]
+            m = m.reshape(shape).permute(*range(0, 2 * nd, 2), *range(1, 2 * nd, 2)).reshape(nb + [-1])
+            act.append(m.any(dim=-1))
+        return torch.stack(act)
+
+# =====================================================================================
+
+    def _get_block_halo_map(self, fields: Sequence[int], active: torch.Tensor, bshape: List[int], width: int,
+                            faces_only: bool = True):
+        """
+        Index map that fills the ghost cells of a batch of blocks from their neighbors.
+
+        The blocks are the active blocks of `fields`, in the order of
+        `torch.nonzero(active)`. Ghost cells of `width` layers take the value of
+        the cell they correspond to after the boundary conditions are applied
+        along each axis (wrapping for periodic axes, even reflection for mirror
+        axes), as `_fill_ghosts()` does for whole fields. If that cell lies in an
+        active block, its position in the batch is stored. Otherwise the value
+        itself is stored, which is the clamped value of an inactive block and
+        does not change.
+
+        Returns the block coordinates (field position and block index per
+        axis), the flat positions of the ghost cells within a padded block, the
+        source positions in the flat batch extended by the constants, and the
+        constants. With `faces_only`, only ghost cells outside the block along
+        one axis are filled, which is all that stencils along the axes need.
+        """
+        nd = self._ndim
+        dev = self._device
+        nb = [int(n) // s for n, s in zip(self._ndiv, bshape)]
+        pad = [s + 2 * width for s in bshape]
+        vpad = int(np.prod(pad))
+        coords = torch.nonzero(active)                                  # (n_blocks, 1 + nd)
+        n_blocks = coords.shape[0]
+        lookup = torch.full(active.shape, -1, dtype=torch.int64, device=dev)
+        lookup[tuple(coords.T)] = torch.arange(n_blocks, device=dev)
+        # Ghost positions within a padded block
+        grids = torch.meshgrid(*[torch.arange(p, device=dev) for p in pad], indexing='ij')
+        local = torch.stack([g.reshape(-1) for g in grids], dim=1)      # (vpad, nd)
+        n_out = torch.zeros(local.shape[0], dtype=torch.int64, device=dev)
+        for a in range(nd):
+            n_out += ((local[:, a] < width) | (local[:, a] >= width + bshape[a])).long()
+        outside = (n_out == 1) if faces_only else (n_out > 0)
+        ghost = local[outside]                                          # (n_ghost, nd)
+        ghost_pos = torch.nonzero(outside).reshape(-1)
+        pstride = [int(np.prod(pad[a + 1:])) for a in range(nd)]
+        src = torch.empty((n_blocks, ghost.shape[0]), dtype=torch.int64, device=dev)
+        const_vals, const_count = [], 0
+        chunk = max(1, (1 << 22) // max(1, ghost.shape[0]))
+        for start in range(0, n_blocks, chunk):
+            c = coords[start:start + chunk]
+            gcell = []
+            for a in range(nd):
+                n = int(self._ndiv[a])
+                g = c[:, 1 + a, None] * bshape[a] + ghost[None, :, a] - width
+                if self._bc[a] == 'PERIODIC':
+                    g = torch.remainder(g, n)
+                else:
+                    g = torch.where(g < 0, -1 - g, torch.where(g >= n, 2 * n - 1 - g, g))
+                gcell.append(g)
+            blk = [torch.div(gcell[a], bshape[a], rounding_mode='floor') for a in range(nd)]
+            loc = [gcell[a] - blk[a] * bshape[a] for a in range(nd)]
+            fpos = c[:, 0, None].expand_as(gcell[0])
+            sb = lookup[(fpos,) + tuple(blk)]
+            off = torch.zeros_like(sb)
+            for a in range(nd):
+                off += (loc[a] + width) * pstride[a]
+            s = torch.where(sb >= 0, sb * vpad + off, torch.zeros_like(sb))
+            inact = sb < 0
+            if bool(inact.any()):
+                fi = fpos[inact]
+                field_idx = torch.as_tensor(np.asarray(fields), device=dev)[fi]
+                vals = self._phi_d[(field_idx,) + tuple(gcell[a][inact] for a in range(nd))]
+                s[inact] = n_blocks * vpad + const_count + torch.arange(vals.numel(), device=dev)
+                const_vals.append(vals)
+                const_count += vals.numel()
+            src[start:start + chunk] = s
+        const = torch.cat(const_vals) if const_vals else torch.zeros(0, dtype=self._phi_d.dtype, device=dev)
+        return coords, ghost_pos, src, const
+
+# =====================================================================================
+
+    def _reinit_pde_blocks(self, fields: Sequence[int], band: float, bshape: List[int]) -> bool:
+        """
+        `_reinit_pde()` restricted to the active blocks of `fields`, written back in place.
+
+        The fields are split into blocks of shape `bshape`. Only blocks within
+        one block of a value inside the band are iterated, as one batch with two
+        ghost layers per block, which are filled from the neighboring blocks
+        after every iteration. Values elsewhere are the clamped values and do
+        not change. Returns False, without changing anything, when more than a fifth of
+        the blocks are active and the dense computation is faster.
+        """
+        nd = self._ndim
+        active = self._get_active_blocks(fields, bshape, band)
+        # Above about a fifth of the blocks, the dense iteration is faster (measured on a GPU
+        # at 256^3: 3.7 s dense, 5.3 s with 32 percent active blocks, 2.4 s with 13 percent)
+        if float(active.float().mean()) > self._block_max_fraction:
+            return False
+        coords, ghost_pos, src, const = self._get_block_halo_map(fields, active, bshape, 2)
+        n_real = coords.shape[0]
+        if n_real == 0:
+            return True
+        pad = [s + 4 for s in bshape]
+        vpad = int(np.prod(pad))
+        # The compiled update sees blocks in chunks of a fixed size, and fewer blocks are padded
+        # to a power of two with inert blocks at +band, so that it is compiled for few shapes
+        chunk = max(1, (1 << 24) // vpad)
+        n_blocks = n_real
+        if self._use_compile:
+            n_blocks = 1 << int(np.ceil(np.log2(max(n_real, 64)))) if n_real <= chunk else -(-n_real // chunk) * chunk
+        if n_blocks > n_real:
+            const = torch.cat([const, const.new_full((1,), float(band))])
+            cidx = n_real * vpad + const.numel() - 1
+            src = torch.where(src >= n_real * vpad, src + (n_blocks - n_real) * vpad, src)
+            cidx += (n_blocks - n_real) * vpad
+            src = torch.cat([src, src.new_full((n_blocks - n_real, src.shape[1]), cidx)])
+        if n_blocks * vpad + const.numel() < (1 << 31):
+            src = src.to(torch.int32)                                    # halves the index traffic
+        nb = [int(n) // s for n, s in zip(self._ndiv, bshape)]
+        perm = list(range(0, 2 * nd, 2)) + list(range(1, 2 * nd, 2))
+        split = []
+        for a in range(nd):
+            split += [nb[a], bshape[a]]
+
+        def blocks_of(k):
+            return self._phi_d[k].view(split).permute(*perm)          # (*nb, *bshape) view
+
+        phi0 = torch.full([n_blocks] + list(bshape), float(band), dtype=self._phi_d.dtype, device=self._device)
+        for i, k in enumerate(fields):
+            sel = torch.nonzero(coords[:, 0] == i).reshape(-1)
+            if sel.numel():
+                phi0[sel] = blocks_of(k)[tuple(coords[sel, 1 + a] for a in range(nd))]
+        storage = torch.empty(n_blocks * vpad + const.numel(), dtype=phi0.dtype, device=self._device)
+        storage[n_blocks * vpad:] = const
+        buf = storage[:n_blocks * vpad].view([n_blocks] + pad)
+        flat = storage
+        dst = (torch.arange(n_blocks, device=self._device, dtype=src.dtype)[:, None] * vpad
+               + ghost_pos.to(src.dtype)[None, :]).reshape(-1)
+        src = src.reshape(-1)
+        fill_fn = _halo_fill
+        if self._use_compile:
+            global _COMPILED_HALO_FILL
+            if _COMPILED_HALO_FILL is None:
+                _COMPILED_HALO_FILL = torch.compile(_halo_fill, dynamic=True)
+            fill_fn = _COMPILED_HALO_FILL
+
+        def fill(b):
+            fill_fn(flat, dst, src)
+
+        out = self._reinit_pde(phi0, band, buf=buf, fill=fill, chunk=chunk)
+        del storage, buf, src
+        for i, k in enumerate(fields):
+            sel = torch.nonzero(coords[:, 0] == i).reshape(-1)
+            if sel.numel():
+                blocks_of(k)[tuple(coords[sel, 1 + a] for a in range(nd))] = out[sel]
+        return True
 
 # =====================================================================================
 
@@ -2144,15 +2542,15 @@ class setup_simulation(setup_io):
         """
         The compiled update of `_reinit_pde()`, or None if compilation is not available.
         """
-        global _COMPILED_REINIT_UPDATE
-        if _COMPILED_REINIT_UPDATE is None:
+        global _COMPILED_REINIT_STEP
+        if _COMPILED_REINIT_STEP is None:
             try:
-                _COMPILED_REINIT_UPDATE = _compile(_reinit_update_dense)
+                _COMPILED_REINIT_STEP = _compile(_reinit_step)
             except Exception as err:                                  # pragma: no cover
                 print(f"Warning: torch.compile is not available ({err}), using the uncompiled reinitialization")
                 self._use_compile = False
                 return None
-        return _COMPILED_REINIT_UPDATE
+        return _COMPILED_REINIT_STEP
 # =====================================================================================
 
     def do_interaction_correction(self, method: Optional[str] = None, report: bool = False) -> Optional[Dict[str, float]]:
@@ -2561,7 +2959,8 @@ class setup_simulation(setup_io):
         evolution, topological changes can bring two domains of the same field
         close to each other, and they would merge if they came into contact.
         This function finds pairs of mobile domains in the same field whose
-        distance in the current adjacency graph is at most `separation`, and
+        distance in the current adjacency graph is at most `separation`
+        (counted as in `do_coloring()`), and
         moves the smaller domain of each pair to a field where it has no
         conflicts, or to a new field (Krill and Chen 2002, Scholtes et al. 2015).
         The affected fields are reinitialized.
@@ -2601,25 +3000,12 @@ class setup_simulation(setup_io):
         index_of = {int(d): i for i, d in enumerate(self._domain_ids)}
         vol = {int(d): int(v) for d, v in zip(present_ids, volumes)}
 
-        # Conflict graph from the adjacency of the present domains
-        pairs = self.get_label_adjacency(domain_map)
-        pairs = pairs[(pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)]
+        # Conflict graph of the present domains
         n = present_ids.size
-        if n == 0 or pairs.shape[0] == 0:
+        if n == 0:
             return 0
-        rows = np.searchsorted(present_ids, pairs[:, 0])
-        cols = np.searchsorted(present_ids, pairs[:, 1])
-        adj = sparse.coo_matrix((np.ones(rows.size), (rows, cols)), shape=(n, n)).tocsr()
-        adj = ((adj + adj.T) > 0).astype(np.int32)
-        conflict = adj.copy()
-        power = adj.copy()
-        for _ in range(separation - 1):
-            power = ((power @ adj) > 0).astype(np.int32)
-            conflict = ((conflict + power) > 0).astype(np.int32)
-        conflict.setdiag(0)
-        conflict.eliminate_zeros()
-        conflict = conflict.tolil()
-
+        immobile = ~self._domain_mobile[np.searchsorted(self._domain_ids, present_ids)]
+        conflict = self._get_conflict_graph(domain_map, present_ids, immobile, separation)
         def field_of(i):
             return int(self._domain_field[index_of[int(present_ids[i])]])
 

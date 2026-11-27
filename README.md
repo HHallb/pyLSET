@@ -1,5 +1,7 @@
 # pyLSET: A Python Package for Level Set Simulations
 
+![polycrystal](https://github.com/HHallb/pyLSET/raw/main/docs/images/pylset_3d_polycrystal.png)
+
 pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. It runs on CPUs or GPUs through PyTorch.
 
 ## Features
@@ -33,7 +35,7 @@ From the repository folder:
 pip install -e .
 ```
 
-Optional dependencies are installed with `pip install -e ".[fmm]"` (scikit-fmm for the 'FMM' method), `".[edt]"` (a faster multilabel EDT), `".[test]"` and `".[docs]"`.
+Optional dependencies are installed with `pip install -e ".[fmm]"` (scikit-fmm for the 'FMM' method), `".[edt]"` (a faster multilabel EDT), `".[mesh]"` (Gmsh for `mesh_domain()`), `".[test]"` and `".[docs]"`.
 
 ## Quick start
 

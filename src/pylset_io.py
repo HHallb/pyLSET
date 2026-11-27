@@ -8,7 +8,7 @@ import os
 import json
 import time
 from scipy import ndimage as ndi
-from typing import Union, List, Dict, Any, Optional
+from typing import Union, List, Dict, Any, Optional, Sequence
 from pylset_pre import setup_pre
 
 PYLSET_HDF5_SCHEMA = '1.0.0'
@@ -288,6 +288,249 @@ class setup_io(setup_pre):
 
 # =====================================================================================
 
+    def mesh_domain(self, domains: Union[int, Sequence[int], None] = None, size_max: Optional[float] = None,
+                    size_growth: float = 0.5, surface_step: int = 1, n_workers: int = 1) -> Dict[str, Any]:
+        """
+        Mesh the interior of domains with triangles (2D) or tetrahedra (3D).
+
+        The boundary of each domain is the zero contour of its level set,
+        found by marching squares (2D) or marching cubes (3D) on the grid. The
+        interior inside this boundary is then meshed by Gmsh, with elements
+        that keep the size of the boundary segments at the boundary and grow
+        towards the inside of the domain. Every element carries the ID of its
+        domain. Whether triangles or tetrahedra are made follows from the
+        dimension of the level set fields.
+
+        Domains are meshed one by one, so the meshes of two neighboring
+        domains do not share nodes, and small gaps remain where the zero
+        contours of the domains do not meet, mainly at junctions. Domains that
+        touch the boundary of the grid are closed by it, also on periodic axes,
+        so a domain crossing a periodic boundary is meshed as separate pieces
+        on the two sides. Inside immobile domains, the level sets of mobile
+        domains are ignored.
+
+        The mesh is meant for visualization, for example by `write_vtk_mesh()`
+        and ParaView, where sets of domains can be selected by their ID.
+        Requires the `gmsh` package.
+
+        Parameters
+        ----------
+        domains : int or list of int, optional
+            ID of the domain, or IDs of the domains, to mesh. By default all
+            domains, mobile and immobile, are meshed.
+        size_max : float, optional
+            Largest element size inside a domain, in the length unit of the
+            grid. Defaults to eight grid spacings times `surface_step`.
+        size_growth : float, optional
+            Increase of the element size per unit distance from the boundary
+            of the domain.
+        surface_step : int, optional
+            Step, in grid points, of the marching squares or cubes. A step
+            larger than 1 gives a coarser boundary with fewer elements.
+        n_workers : int, optional
+            Number of processes that mesh domains in parallel. Where processes
+            cannot be forked (Windows), the calling script must guard its main
+            code by `if __name__ == '__main__':`.
+
+        Returns
+        -------
+        mesh : dict
+            'points' : ndarray of float, shape (n_points, ndim)
+                Node coordinates.
+            'cells' : ndarray of int, shape (n_cells, ndim + 1)
+                Node indices of the triangles or tetrahedra.
+            'domain_id' : ndarray of int, shape (n_cells,)
+                Domain ID of each element.
+            'failed' : list of int
+                IDs of domains for which Gmsh could not make a mesh.
+
+        Raises
+        ------
+        ValueError
+            If a requested domain does not exist or no level set fields are set.
+        """
+        if getattr(self, '_phi_d', None) is None or self._domain_ids is None:
+            raise ValueError("Level set fields must be set before meshing")
+        if self._verbose:
+            tstart = time.time()
+        ids = np.asarray(self._domain_ids)
+        if domains is None:
+            selected = ids
+        else:
+            selected = np.atleast_1d(np.asarray(domains, dtype=np.int64))
+            missing = selected[~np.isin(selected, ids)]
+            if missing.size:
+                raise ValueError(f"Unknown domain IDs: {missing.tolist()}")
+        h = np.asarray(self._ddiv, dtype=float)
+        step = max(1, int(surface_step))
+        size_min = float(h.min()) * step
+        if size_max is None:
+            size_max = 8.0 * size_min
+        size_max = max(float(size_max), size_min)
+
+        domain_map = self.get_domain_map()
+        field_of = dict(zip(ids.tolist(), np.asarray(self._domain_field).tolist()))
+        mobile_of = dict(zip(ids.tolist(), np.asarray(self._domain_mobile).tolist()))
+        lut = np.full(int(ids.max()) + 2, -1, dtype=np.int64)        # field of each domain ID, -1 for voids
+        lut[ids] = self._domain_field
+        field_map = lut[domain_map]
+        slices = ndi.find_objects(domain_map + 1)
+        imm_fields = np.flatnonzero(~np.asarray(self._field_mobile))
+        imm_d = torch.as_tensor(imm_fields, device=self._device) if imm_fields.size else None
+        n = np.array(self._ndiv)
+        margin = 2
+
+        def tasks():
+            for d in selected.tolist():
+                sl = slices[d] if d < len(slices) else None
+                if sl is None:
+                    continue
+                sl = tuple(slice(max(s.start - margin, 0), min(s.stop + margin, int(n[a]))) for a, s in enumerate(sl))
+                k = field_of[d]
+                with torch.no_grad():
+                    f = self._phi_d[k][sl]
+                    if mobile_of[d] and imm_d is not None:
+                        f = torch.minimum(f, -torch.max(self._phi_d[imm_d][(slice(None),) + sl], dim=0).values)
+                    f = f.detach().to(torch.float64).cpu().numpy()
+                # Other domains of the same field are excluded
+                other = (field_map[sl] == k) & (domain_map[sl] != d)
+                f = np.where(other, -np.abs(f), f)
+                if f.max() <= 0:
+                    continue
+                start = np.array([s.start for s in sl], dtype=float)
+                touch = np.array([[s.start == 0, s.stop == int(n[a])] for a, s in enumerate(sl)])
+                yield d, f, start, touch
+
+        args = dict(h=h, step=step, size_min=size_min, size_max=size_max, size_growth=float(size_growth))
+        results = []
+        if n_workers > 1:
+            # At most a few domains per worker are queued, so that the crops are not all held in memory at once
+            # Workers are forked where possible, so that the calling script is not run again in each
+            # worker. They use numpy, scikit-image and Gmsh only, never torch.
+            import multiprocessing as mp
+            import warnings
+            from collections import deque
+            method = 'fork' if 'fork' in mp.get_all_start_methods() else 'spawn'
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', DeprecationWarning)
+                pool = mp.get_context(method).Pool(int(n_workers))
+            with pool:
+                pending = deque()
+                for t in tasks():
+                    pending.append(pool.apply_async(_mesh_domain_worker, ((t, args),)))
+                    while len(pending) >= 4 * int(n_workers):
+                        results.append(pending.popleft().get())
+                while pending:
+                    results.append(pending.popleft().get())
+        else:
+            for t in tasks():
+                results.append(_mesh_domain_worker((t, args)))
+
+        nd = self._ndim
+        points, cells, dids, failed = [], [], [], []
+        offset = 0
+        for d, pts, cel in results:
+            if pts is None:
+                failed.append(d)
+                continue
+            points.append(pts)
+            cells.append(cel + offset)
+            dids.append(np.full(len(cel), d, dtype=np.int64))
+            offset += len(pts)
+        mesh = {
+            'points': np.vstack(points) if points else np.zeros((0, nd)),
+            'cells': np.vstack(cells) if cells else np.zeros((0, nd + 1), dtype=np.int64),
+            'domain_id': np.concatenate(dids) if dids else np.zeros(0, dtype=np.int64),
+            'failed': failed,
+        }
+        if failed:
+            print(f"Warning: Gmsh could not mesh domains {failed}")
+        if self._verbose:
+            print(f"Time to mesh {len(results)} domains, {len(mesh['cells'])} elements: {time.time() - tstart:.2f} s")
+        return mesh
+
+# =====================================================================================
+
+    def write_vtk_mesh(self, filename: str, mesh: Dict[str, Any],
+                       cell_data: Optional[Dict[str, np.ndarray]] = None) -> None:
+        """
+        Save a mesh from `mesh_domain()` to a VTK unstructured grid file (.vtu).
+
+        Each triangle or tetrahedron carries the ID of its domain ('domain_id')
+        and whether the domain is mobile ('mobile', 1 or 0). In ParaView, sets of
+        domains can for example be shown by a Threshold filter on 'domain_id'.
+
+        Parameters
+        ----------
+        filename : str
+            Output file name, with or without the .vtu extension.
+        mesh : dict
+            Mesh with the entries 'points', 'cells' and 'domain_id', as returned
+            by `mesh_domain()`.
+        cell_data : dict of ndarray, optional
+            Additional arrays with one value per element, by name. Values per
+            domain are mapped to the elements by their domain ID, for example
+            `{'size': size_of_domain[mesh['domain_id']]}`.
+
+        Raises
+        ------
+        ValueError
+            If an array in `cell_data` does not have one value per element.
+        """
+        import vtk
+        from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+
+        if self._verbose:
+            tstart = time.time()
+        if not filename.endswith('.vtu'):
+            filename = filename + '.vtu'
+        self._make_dir(filename)
+        pts = np.asarray(mesh['points'], dtype=np.float64)
+        cells = np.asarray(mesh['cells'], dtype=np.int64)
+        did = np.asarray(mesh['domain_id'], dtype=np.int64)
+        if pts.shape[1] == 2:
+            pts = np.column_stack([pts, np.zeros(len(pts))])
+        nv = cells.shape[1]
+        cell_type = vtk.VTK_TRIANGLE if nv == 3 else vtk.VTK_TETRA
+
+        grid = vtk.vtkUnstructuredGrid()
+        vtk_points = vtk.vtkPoints()
+        vtk_points.SetData(numpy_to_vtk(pts.astype(np.float32), deep=True))
+        grid.SetPoints(vtk_points)
+        offsets = numpy_to_vtkIdTypeArray(np.arange(0, (len(cells) + 1) * nv, nv, dtype=np.int64), deep=True)
+        conn = numpy_to_vtkIdTypeArray(np.ascontiguousarray(cells.ravel()), deep=True)
+        cell_array = vtk.vtkCellArray()
+        cell_array.SetData(offsets, conn)
+        grid.SetCells(cell_type, cell_array)
+
+        mobile = np.ones(len(did), dtype=np.int32)
+        if self._domain_ids is not None and self._domain_mobile is not None and len(did):
+            lut = np.ones(int(max(did.max(), np.max(self._domain_ids))) + 1, dtype=np.int32)
+            lut[self._domain_ids] = np.asarray(self._domain_mobile, dtype=np.int32)
+            mobile = lut[did]
+        arrays = [('domain_id', did), ('mobile', mobile)] + list((cell_data or {}).items())
+        for name, data in arrays:
+            data = np.asarray(data)
+            if data.shape[0] != len(cells):
+                raise ValueError(f"Cell array '{name}' has {data.shape[0]} values, expected {len(cells)}")
+            if np.issubdtype(data.dtype, np.integer) or data.dtype == bool:
+                arr = numpy_to_vtk(np.ascontiguousarray(data, dtype=np.int32), deep=True, array_type=vtk.VTK_INT)
+            else:
+                arr = numpy_to_vtk(np.ascontiguousarray(data, dtype=np.float32), deep=True, array_type=vtk.VTK_FLOAT)
+            arr.SetName(name)
+            grid.GetCellData().AddArray(arr)
+
+        writer = vtk.vtkXMLUnstructuredGridWriter()
+        writer.SetFileName(filename)
+        writer.SetInputData(grid)
+        writer.SetDataModeToBinary()
+        writer.SetCompressorTypeToZLib()
+        writer.Write()
+        if self._verbose:
+            print(f'Time to write VTK mesh file {filename}: {time.time() - tstart:.2f} s')
+
+# =====================================================================================
+
     def _config_to_json(self, config: Dict[str, Any]) -> str:
         """
         Serialize a configuration dictionary, converting data types to strings.
@@ -467,3 +710,190 @@ class setup_io(setup_pre):
             f.write(f'bc          = {self._bc}\n\n')
             for k, v in config.items():
                 f.write(f'{k:24s} = {v}\n')
+
+
+# =====================================================================================
+# Meshing of domain interiors by Gmsh, at module level so that worker processes can use it
+# =====================================================================================
+
+def _winding_2d(loop: np.ndarray, p: np.ndarray) -> float:
+    """Winding number of a closed polygon (m, 2) around a point."""
+    a = loop - p
+    b = np.roll(a, -1, axis=0)
+    ang = np.arctan2(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0], np.einsum('ij,ij->i', a, b))
+    return ang.sum() / (2 * np.pi)
+
+
+def _winding_3d(verts: np.ndarray, faces: np.ndarray, p: np.ndarray) -> float:
+    """Winding number of a closed triangulated surface around a point (solid angle sum)."""
+    a, b, c = (verts[faces[:, i]] - p for i in range(3))
+    la, lb, lc = (np.linalg.norm(x, axis=1) for x in (a, b, c))
+    num = np.einsum('ij,ij->i', a, np.cross(b, c))
+    den = la * lb * lc + np.einsum('ij,ij->i', a, b) * lc + np.einsum('ij,ij->i', a, c) * lb \
+        + np.einsum('ij,ij->i', b, c) * la
+    return 2 * np.arctan2(num, den).sum() / (4 * np.pi)
+
+
+def _get_domain_shells(f: np.ndarray, step: int, touch: np.ndarray):
+    """
+    Closed boundary pieces of the positive part of `f`.
+
+    `f` is sampled every `step` points and padded by one negative layer, which
+    closes the domain. Where the array touches the grid boundary (`touch`,
+    shape (ndim, 2)), the layer value puts the zero contour on the grid
+    boundary. Returns a list of (outer, holes), where each piece is a closed
+    polygon (m, 2) in 2D or a tuple (verts, faces) in 3D, in index
+    coordinates of the sampled and padded array.
+    """
+    from skimage import measure
+    nd = f.ndim
+    fs = f[(slice(None, None, step),) * nd]
+    pad = np.pad(fs, 1, mode='constant')
+    for ax in range(nd):
+        length = f.shape[ax]
+        last = (length - 1) // step * step
+        for side, src, dst, gap in ((0, 1, 0, 0.5), (1, -2, -1, length - 0.5 - last)):
+            factor = step / gap - 1.0 if touch[ax, side] else 1.0
+            idx_src = [slice(None)] * nd
+            idx_dst = [slice(None)] * nd
+            idx_src[ax], idx_dst[ax] = src, dst
+            pad[tuple(idx_dst)] = -np.abs(pad[tuple(idx_src)]) * max(factor, 1e-3)
+    pieces = []
+    if f.ndim == 2:
+        for c in measure.find_contours(pad, 0.0):
+            c = c[:-1] if np.allclose(c[0], c[-1]) else c
+            keep = np.concatenate([[True], np.linalg.norm(np.diff(c, axis=0), axis=1) > 0.05])
+            c = c[keep]
+            if len(c) >= 3 and np.linalg.norm(c[-1] - c[0]) <= 0.05:
+                c = c[:-1]
+            if len(c) < 3:
+                continue
+            area = 0.5 * np.sum(c[:, 0] * np.roll(c[:, 1], -1) - np.roll(c[:, 0], -1) * c[:, 1])
+            pieces.append((c, area))
+    else:
+        import scipy.sparse as sp
+        from scipy.sparse import csgraph
+        try:
+            verts, faces, _, _ = measure.marching_cubes(pad, 0.0, allow_degenerate=False)
+        except (ValueError, RuntimeError):
+            return []
+        if len(faces) == 0:
+            return []
+        nv = len(verts)
+        adj = sp.coo_matrix((np.ones(faces.size), (np.repeat(faces[:, 0], 3), faces.ravel())), shape=(nv, nv))
+        n_comp, comp = csgraph.connected_components(adj, directed=False)
+        fcomp = comp[faces[:, 0]]
+        for c in range(n_comp):
+            fc = faces[fcomp == c]
+            if len(fc) < 4:
+                continue
+            used = np.unique(fc)
+            remap = np.full(nv, -1, dtype=np.int64)
+            remap[used] = np.arange(len(used))
+            v, fcl = verts[used], remap[fc]
+            p = v[fcl]
+            vol = np.einsum('ij,ij->i', p[:, 0], np.cross(p[:, 1], p[:, 2])).sum() / 6.0
+            pieces.append(((v, fcl), vol))
+    # Outer boundaries have a negative signed measure (marching squares and cubes orientation), holes a positive one
+    outers = [p for p, m in pieces if m < 0]
+    holes = [p for p, m in pieces if m > 0]
+    shells = [(o, []) for o in outers]
+    for hole in holes:
+        if not shells:
+            break
+        if len(shells) == 1:
+            shells[0][1].append(hole)
+            continue
+        q = hole[0] if f.ndim == 2 else hole[0][0]
+        for o, hl in shells:
+            w = _winding_2d(o, q) if f.ndim == 2 else _winding_3d(o[0], o[1], q)
+            if abs(w) > 0.5:
+                hl.append(hole)
+                break
+    return shells
+
+
+def _mesh_domain_worker(task):
+    """Mesh one domain with Gmsh. Returns (domain_id, points, cells), with None on failure."""
+    (d, f, start, touch), a = task
+    import gmsh
+    h = a['h']
+    nd = f.ndim
+    shells = _get_domain_shells(f, a['step'], touch)
+    if not shells:
+        return d, np.zeros((0, nd)), np.zeros((0, nd + 1), dtype=np.int64)
+
+    def to_phys(idx):
+        return ((idx - 1) * a['step'] + start + 0.5) * h          # sampled and padded index to physical coordinates
+
+    gmsh.initialize(readConfigFiles=False)
+    try:
+        gmsh.option.setNumber('General.Terminal', 0)
+        gmsh.option.setNumber('General.NumThreads', 1)
+        gmsh.model.add(f'domain_{d}')
+        node = 1
+        bnd_tags = []
+
+        def add_loop(points_idx):
+            nonlocal node
+            m = len(points_idx)
+            tags = np.arange(node, node + m)
+            node += m
+            t = gmsh.model.addDiscreteEntity(1)
+            xyz = np.column_stack([to_phys(points_idx), np.zeros(m)])
+            gmsh.model.mesh.addNodes(1, t, tags, xyz.ravel())
+            gmsh.model.mesh.addElementsByType(t, 1, [], np.column_stack([tags, np.roll(tags, -1)]).ravel())
+            bnd_tags.append(t)
+            return gmsh.model.geo.addCurveLoop([t])
+
+        def add_surface(vf):
+            nonlocal node
+            v, fc = vf
+            tags = np.arange(node, node + len(v))
+            node += len(v)
+            t = gmsh.model.addDiscreteEntity(2)
+            gmsh.model.mesh.addNodes(2, t, tags, to_phys(v).ravel())
+            gmsh.model.mesh.addElementsByType(t, 2, [], tags[fc].ravel())
+            bnd_tags.append(t)
+            return gmsh.model.geo.addSurfaceLoop([t])
+
+        for outer, holes in shells:
+            if nd == 2:
+                loops = [add_loop(outer)] + [add_loop(hl) for hl in holes]
+                gmsh.model.geo.addPlaneSurface(loops)
+            else:
+                loops = [add_surface(outer)] + [add_surface(hl) for hl in holes]
+                gmsh.model.geo.addVolume(loops)
+        gmsh.model.geo.synchronize()
+
+        fd = gmsh.model.mesh.field.add('Distance')
+        gmsh.model.mesh.field.setNumbers(fd, 'CurvesList' if nd == 2 else 'SurfacesList', bnd_tags)
+        ft = gmsh.model.mesh.field.add('Threshold')
+        gmsh.model.mesh.field.setNumber(ft, 'InField', fd)
+        gmsh.model.mesh.field.setNumber(ft, 'SizeMin', a['size_min'])
+        gmsh.model.mesh.field.setNumber(ft, 'SizeMax', a['size_max'])
+        gmsh.model.mesh.field.setNumber(ft, 'DistMin', 0.0)
+        gmsh.model.mesh.field.setNumber(ft, 'DistMax', max((a['size_max'] - a['size_min']) / a['size_growth'], 1e-12))
+        gmsh.model.mesh.field.setAsBackgroundMesh(ft)
+        for key in ('Mesh.MeshSizeExtendFromBoundary', 'Mesh.MeshSizeFromPoints', 'Mesh.MeshSizeFromCurvature'):
+            gmsh.option.setNumber(key, 0)
+        gmsh.model.mesh.generate(nd)
+
+        etype = 2 if nd == 2 else 4
+        conn = []
+        for dim, tag in gmsh.model.getEntities(nd):
+            _, enodes = gmsh.model.mesh.getElementsByType(etype, tag)
+            conn.append(enodes)
+        conn = np.concatenate(conn).astype(np.int64).reshape(-1, nd + 1)
+        tags, coords, _ = gmsh.model.mesh.getNodes()
+        coords = coords.reshape(-1, 3)[:, :nd]
+        order = np.argsort(tags)
+        tags, coords = tags[order], coords[order]
+        used = np.unique(conn)
+        pos = np.searchsorted(tags, used)
+        remap = np.searchsorted(used, conn)
+        return d, coords[pos], remap
+    except Exception:
+        return d, None, None
+    finally:
+        gmsh.finalize()

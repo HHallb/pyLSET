@@ -960,6 +960,55 @@ class setup_base(setup_grid):
 
 # =====================================================================================
 
+    def get_boundary_frame_matrices(self, orientation_a, orientation_b, normal):
+        """
+        Orientations of two crystals in the frame of the boundary between them.
+
+        Given orientation matrices `g` (lab to crystal, `v_crystal = g v_lab`)
+        and a lab frame unit normal pointing from crystal a into crystal b,
+        returns `P = T g_a^T` and `Q = T g_b^T`, where `T` rotates the lab frame
+        so that the normal becomes the x axis. `P` and `Q` are crystal to
+        boundary frame matrices, and the first row of `P` is the normal in the
+        frame of crystal a. This is the input of grain boundary energy models
+        such as GB5DOF. Works with numpy arrays or torch tensors.
+
+        Parameters
+        ----------
+        orientation_a, orientation_b : ndarray or torch.Tensor, shape (n, 3, 3)
+            Orientation matrices of the two crystals.
+        normal : ndarray or torch.Tensor, shape (n, 3)
+            Unit normals pointing from crystal a into crystal b.
+
+        Returns
+        -------
+        P, Q : ndarray or torch.Tensor, shape (n, 3, 3)
+        """
+        if isinstance(normal, torch.Tensor):
+            xp_stack, xp_cross = torch.stack, torch.linalg.cross
+            n = normal / torch.clamp(torch.linalg.norm(normal, dim=-1, keepdim=True), min=1.0e-300)
+            # Helper axis least aligned with the normal
+            k = torch.argmin(torch.abs(n), dim=-1)
+            e = torch.nn.functional.one_hot(k, 3).to(n.dtype)
+            t1 = xp_cross(n, e, dim=-1)
+            t1 = t1 / torch.linalg.norm(t1, dim=-1, keepdim=True)
+            t2 = xp_cross(n, t1, dim=-1)
+            T = xp_stack([n, t1, t2], dim=-2)
+            ga = torch.as_tensor(orientation_a, dtype=n.dtype, device=n.device)
+            gb = torch.as_tensor(orientation_b, dtype=n.dtype, device=n.device)
+            return torch.matmul(T, ga.transpose(-1, -2)), torch.matmul(T, gb.transpose(-1, -2))
+        n = np.asarray(normal, dtype=float)
+        n = n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1.0e-300)
+        e = np.eye(3)[np.argmin(np.abs(n), axis=-1)]
+        t1 = np.cross(n, e)
+        t1 /= np.linalg.norm(t1, axis=-1, keepdims=True)
+        t2 = np.cross(n, t1)
+        T = np.stack([n, t1, t2], axis=-2)
+        ga = np.asarray(orientation_a, dtype=float)
+        gb = np.asarray(orientation_b, dtype=float)
+        return np.matmul(T, np.swapaxes(ga, -1, -2)), np.matmul(T, np.swapaxes(gb, -1, -2))
+
+# =====================================================================================
+
     def get_cubic_symmetry_operators(self) -> np.ndarray:
         """
         The 24 proper rotations of the cubic point group.
@@ -982,14 +1031,21 @@ class setup_base(setup_grid):
 # =====================================================================================
 
     def get_misorientation_angle(self, orientation_a: np.ndarray, orientation_b: np.ndarray,
-                                 symmetry: Union[str, int] = 'cubic') -> np.ndarray:
+                                 symmetry: Union[str, int] = 'cubic', convention: str = 'lab_to_crystal') -> np.ndarray:
         """
-        Misorientation angle between pairs of crystal orientations.
+        Disorientation angle between pairs of crystal orientations.
+
+        The disorientation is the misorientation with the smallest rotation
+        angle among all symmetrically equivalent descriptions, taking the
+        crystal symmetry of both grains and the switching symmetry (exchange of
+        the two grains) into account. For the angle alone, the switching
+        symmetry does not change the result.
 
         In 2D, orientations are angles (radians) and `symmetry` is the n-fold
         rotational symmetry of the crystal (an integer, for example 4 or 6,
         'cubic' for the 4-fold symmetry of a square lattice, or 'none'). In 3D,
-        orientations are rotation matrices and `symmetry` is 'cubic' or 'none'.
+        orientations are rotation matrices and `symmetry` is 'cubic' (the 24
+        proper rotations of the cubic point group) or 'none'.
 
         Parameters
         ----------
@@ -997,11 +1053,16 @@ class setup_base(setup_grid):
             Shape (n,) of angles in 2D, or (n, 3, 3) of rotation matrices in 3D.
         symmetry : str or int, optional
             Crystal symmetry, see above.
+        convention : str, optional
+            Convention of 3D matrices, 'lab_to_crystal' (default, `v_crystal =
+            g v_lab`, as stored by `set_domain_orientations()`) or
+            'crystal_to_lab'. With the wrong convention the crystal symmetry is
+            applied on the wrong side and the angles are wrong.
 
         Returns
         -------
         theta : ndarray, shape (n,)
-            Misorientation angle in radians, the smallest over symmetry equivalents.
+            Disorientation angle in radians.
         """
         a = np.asarray(orientation_a, dtype=float)
         b = np.asarray(orientation_b, dtype=float)
@@ -1012,12 +1073,84 @@ class setup_base(setup_grid):
             period = 2.0 * np.pi / fold
             d = np.mod(d, period)
             return np.minimum(d, period - d)
-        delta = np.matmul(a, np.swapaxes(b, 1, 2))                   # R_a R_b^T
-        ops = np.eye(3)[None] if str(symmetry).lower() == 'none' else self.get_cubic_symmetry_operators()
-        # tr(S R_a R_b^T) = sum_ij S_ij delta_ji for all operators S, as one matrix product
-        traces = delta.reshape(len(delta), 9) @ np.swapaxes(ops, 1, 2).reshape(len(ops), 9).T
+        traces, _, _ = self._get_misorientation_traces(a, b, symmetry, convention)
         cos_theta = np.clip((np.max(traces, axis=1) - 1.0) / 2.0, -1.0, 1.0)
         return np.arccos(cos_theta)
+
+# =====================================================================================
+
+    def get_disorientation(self, orientation_a: np.ndarray, orientation_b: np.ndarray,
+                           symmetry: str = 'cubic', convention: str = 'lab_to_crystal') -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Disorientation angle and axis between pairs of 3D crystal orientations.
+
+        The angle is that of `get_misorientation_angle()`. The axis is given in
+        crystal coordinates and, for cubic symmetry, in the fundamental zone
+        with the switching symmetry, that is with components `u >= v >= w >= 0`
+        (the standard stereographic triangle). The proper rotations of the cubic
+        group permute the axis components with sign changes of determinant +1,
+        and exchanging the two grains reverses the axis, which together allow
+        any permutation and any signs.
+
+        Parameters
+        ----------
+        orientation_a, orientation_b : ndarray, shape (n, 3, 3)
+            Rotation matrices.
+        symmetry : str, optional
+            'cubic' or 'none'.
+        convention : str, optional
+            'lab_to_crystal' (default) or 'crystal_to_lab', see
+            `get_misorientation_angle()`.
+
+        Returns
+        -------
+        theta : ndarray, shape (n,)
+            Disorientation angle in radians.
+        axis : ndarray, shape (n, 3)
+            Unit rotation axis in crystal coordinates. Zero where the angle is
+            zero. With symmetry 'none' the axis is that of `g_a g_b^T`.
+        """
+        a = np.asarray(orientation_a, dtype=float)
+        b = np.asarray(orientation_b, dtype=float)
+        if a.ndim != 3:
+            raise ValueError("get_disorientation() is for 3D rotation matrices")
+        traces, delta, ops = self._get_misorientation_traces(a, b, symmetry, convention)
+        best = np.argmax(traces, axis=1)
+        m = np.matmul(ops[best], delta)                                # S delta with the smallest angle
+        theta = np.arccos(np.clip((np.trace(m, axis1=1, axis2=2) - 1.0) / 2.0, -1.0, 1.0))
+        axis = np.stack([m[:, 2, 1] - m[:, 1, 2], m[:, 0, 2] - m[:, 2, 0], m[:, 1, 0] - m[:, 0, 1]], axis=1)
+        # Near 180 degrees (only possible without symmetry) the axis follows from the symmetric part
+        large = theta > np.pi - 1.0e-4
+        if np.any(large):
+            sym_part = (m[large] + np.swapaxes(m[large], 1, 2)) / 2.0 + np.eye(3)
+            col = np.argmax(np.linalg.norm(sym_part, axis=1), axis=1)
+            axis[large] = sym_part[np.arange(col.size), :, col]
+        norm = np.linalg.norm(axis, axis=1, keepdims=True)
+        axis = np.where(norm > 1.0e-12, axis / np.maximum(norm, 1.0e-300), 0.0)
+        if str(symmetry).lower() == 'cubic':
+            axis = -np.sort(-np.abs(axis), axis=1)
+        return theta, axis
+
+# =====================================================================================
+
+    def _get_misorientation_traces(self, a: np.ndarray, b: np.ndarray, symmetry, convention):
+        """
+        Traces of `S g_a g_b^T` for all symmetry operators `S`, with `g` lab to crystal.
+        """
+        conv = str(convention).lower()
+        if conv == 'crystal_to_lab':
+            a, b = np.swapaxes(a, 1, 2), np.swapaxes(b, 1, 2)
+        elif conv != 'lab_to_crystal':
+            raise ValueError("convention must be 'lab_to_crystal' or 'crystal_to_lab'")
+        sym = str(symmetry).lower()
+        if sym not in ('cubic', 'none'):
+            raise ValueError("symmetry must be 'cubic' or 'none' in 3D")
+        delta = np.matmul(a, np.swapaxes(b, 1, 2))                   # g_a g_b^T, crystal b to crystal a
+        ops = np.eye(3)[None] if sym == 'none' else self.get_cubic_symmetry_operators()
+        # tr(S S1 delta S2^T) = tr(S2^T S S1 delta), so left multiplication covers all pairs of
+        # operators, and the switched misorientation delta^T has the same traces
+        traces = delta.reshape(len(delta), 9) @ np.swapaxes(ops, 1, 2).reshape(len(ops), 9).T
+        return traces, delta, ops
 
 # =====================================================================================
 

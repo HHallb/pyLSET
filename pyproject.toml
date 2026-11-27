@@ -35,6 +35,9 @@ dependencies = [
 fmm = [
     "scikit-fmm",
 ]
+mesh = [
+    "gmsh",
+]
 edt = [
     "edt",
 ]
