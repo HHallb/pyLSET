@@ -1,4 +1,4 @@
-![PyPI](https://img.shields.io/pypi/v/pypfc)
+![PyPI](https://img.shields.io/pypi/v/pylset)
 ![License](https://img.shields.io/github/license/HHallb/pyLSET)
 
 ![pyLSET logo](https://github.com/HHallb/pyLSET/raw/main/docs/images/pyLSET_logo_transparent.png)
