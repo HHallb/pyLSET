@@ -776,6 +776,88 @@ class setup_base(setup_grid):
 
 # =====================================================================================
 
+    def get_stiffness_flow_term(self, f: torch.Tensor, stiffness: torch.Tensor, eps: float = 1.0e-12) -> torch.Tensor:
+        """
+        Evaluate `Gamma : (P H P)`, the weighted curvature flow term with a stiffness tensor.
+
+        `H` is the Hessian of `f`, `P = I - n n` the projection onto the tangent
+        plane of its level sets, with `n = grad f/|grad f|`, and `Gamma` a
+        symmetric tensor field, the interface stiffness. The term is evaluated
+        as `Gamma : H - 2 (Gamma n).(H n) + (n.Gamma n)(n.H n)` with central
+        differences. With `Gamma = P` it equals `get_curvature_flow_term()`, and
+        with `Gamma = s P` in 2D it is `s` times that term.
+
+        Parameters
+        ----------
+        f : torch.Tensor
+            Field with shape `(..., *ndiv)`.
+        stiffness : torch.Tensor
+            Tensor components with shape `(ndim (ndim + 1)/2, *ndiv)`, in the
+            order xx, yy, xy in 2D and xx, yy, zz, xy, xz, yz in 3D.
+        eps : float, optional
+            Regularization of `|grad f|^2`.
+
+        Returns
+        -------
+        term : torch.Tensor
+            Weighted curvature flow term with the shape of `f`.
+        """
+        nd = self._ndim
+        h = [float(v) for v in self._ddiv]
+        pairs = [(a, a) for a in range(nd)] + [(a, b) for a in range(nd) for b in range(a + 1, nd)]
+        P = self._get_padded(f, 1)
+
+        def body(P, G):
+            def at(*sh):
+                shift = [0] * nd
+                for a, s in sh:
+                    shift[a] += s
+                return self._get_padded_view(P, 1, shift)
+            c = at()
+            grad = [(at((a, 1)) - at((a, -1))).div_(2.0 * h[a]) for a in range(nd)]
+            norm = grad[0] * grad[0]
+            for g in grad[1:]:
+                norm.add_(g * g)
+            norm.clamp_(min=eps).sqrt_()
+            n = [g.div_(norm) for g in grad]
+            del norm
+            hn = [torch.zeros_like(c) for _ in range(nd)]   # H n
+            gn = [torch.zeros_like(c) for _ in range(nd)]   # Gamma n
+            term = torch.zeros_like(c)
+            for k, (a, b) in enumerate(pairs):
+                if a == b:
+                    hab = (at((a, 1)) + at((a, -1))).sub_(2.0 * c).div_(h[a] ** 2)
+                else:
+                    hab = (at((a, 1), (b, 1)) - at((a, 1), (b, -1))).sub_(at((a, -1), (b, 1))).add_(at((a, -1), (b, -1)))
+                    hab.div_(4.0 * h[a] * h[b])
+                gab = G[k]
+                term.add_(hab * gab * (1.0 if a == b else 2.0))
+                hn[a].add_(hab * n[b])
+                gn[a].add_(gab * n[b])
+                if a != b:
+                    hn[b].add_(hab * n[a])
+                    gn[b].add_(gab * n[a])
+                del hab
+            nhn = sum(hn[a] * n[a] for a in range(nd))
+            ngn = sum(gn[a] * n[a] for a in range(nd))
+            for a in range(nd):
+                term.sub_(2.0 * gn[a] * hn[a])
+            return term.add_(ngn * nhn)
+
+        # Slabs along the first spatial axis keep the temporaries small for large fields
+        lead = f.dim() - nd
+        n0 = int(f.shape[lead])
+        chunk = max(1, min(n0, _SLAB_POINTS // max(1, f.numel() // n0)))
+        if chunk >= n0:
+            return body(P, stiffness)
+        out = torch.empty_like(f)
+        for i0 in range(0, n0, chunk):
+            length = min(chunk, n0 - i0)
+            out.narrow(lead, i0, length).copy_(body(P.narrow(lead, i0, length + 2), stiffness.narrow(1, i0, length)))
+        return out
+
+# =====================================================================================
+
     def get_mean_curvature(self, f: torch.Tensor, eps: float = 1.0e-12) -> torch.Tensor:
         """
         Mean curvature (sum of principal curvatures) of the level sets of `f`.

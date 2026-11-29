@@ -12,6 +12,7 @@ from scipy import sparse
 from typing import Union, List, Optional, Dict, Any, Sequence, Callable, Tuple
 from pylset_io import setup_io
 from pylset_base import _compile
+from pylset_field import ScalarField
 
 __version__ = '0.0.1'
 
@@ -229,7 +230,12 @@ class setup_simulation(setup_io):
         self._energy_fn           = None # Callable giving the energy of an interface
         self._mobility_on_device  = False # Call the mobility function with device tensors
         self._energy_on_device    = False # Call the energy function with device tensors
-        self._stiffness_d         = None # Interface stiffness field (2D, 'Stiffness' form)
+        self._mobility_field      = None # Name of the scalar field passed to the mobility function
+        self._energy_field        = None # Name of the scalar field passed to the energy function
+        self._field_dependence    = None # (field name, mobility factor, energy factor) on the grid
+        self._property_base       = {}   # Mobility, energy and stiffness before the field factors
+        self._stiffness_d         = None # Interface stiffness, scalar field in 2D, tensor components in 3D ('Stiffness' form)
+        self._stiffness_max_d     = None # Largest eigenvalue of the 3D stiffness tensor
         self._energy_grad_d       = None # Gradient of the energy field ('Gradient' form)
         self._properties_valid    = True
         self._domain_orientations = None
@@ -264,6 +270,7 @@ class setup_simulation(setup_io):
         self._step           = 0
         self._domain_map_prev = None
         self._contact_cache   = None # Mask and normal of immobile regions, built on demand
+        self._scalar_fields   = {}   # Scalar fields by name (pylset_field.ScalarField)
 
 # =====================================================================================
 
@@ -338,7 +345,7 @@ class setup_simulation(setup_io):
 # =====================================================================================
 
     def set_interface_mobility(self, interface_mobility: Union[float, np.ndarray, Callable],
-                               on_device: bool = False) -> None:
+                               on_device: bool = False, field: Optional[str] = None) -> None:
         """
         Set the interface mobility.
 
@@ -360,15 +367,26 @@ class setup_simulation(setup_io):
             arrays. It must then return a tensor. This avoids copies to the host
             for expensive functions, such as batched grain boundary energy
             models running on a GPU.
+        field : str, optional
+            Name of a scalar field (`add_scalar_field()`). The function is then
+            called as `f(domain_a, domain_b, normal, u)` with the field values u at
+            the interface points, and `do_property_update()` must be called after
+            the field changes. For a factor on the grid, see `set_field_dependence()`.
         """
+        self._property_base.pop('mobility', None)
         if callable(interface_mobility):
             self._mobility_fn = interface_mobility
             self._mobility_on_device = bool(on_device)
+            self._mobility_field = field
             self._interface_mobility = 1.0
             self._properties_valid = False
         else:
+            if field is not None:
+                raise ValueError("field needs a mobility function")
             self._mobility_fn = None
+            self._mobility_field = None
             self._interface_mobility = self._set_property(interface_mobility, 'interface_mobility')
+        self._apply_field_factors()
 
 # =====================================================================================
 
@@ -387,7 +405,7 @@ class setup_simulation(setup_io):
 # =====================================================================================
 
     def set_interface_energy(self, interface_energy: Union[float, np.ndarray, Callable],
-                             on_device: bool = False) -> None:
+                             on_device: bool = False, field: Optional[str] = None) -> None:
         """
         Set the interface energy.
 
@@ -403,17 +421,28 @@ class setup_simulation(setup_io):
         on_device : bool, optional
             Call the function with torch tensors on the computing device, see
             `set_interface_mobility()`.
+        field : str, optional
+            Name of a scalar field whose values at the interface points are passed
+            as a fourth argument, see `set_interface_mobility()`.
         """
         self._energy_grad_d = None
         self._stiffness_d = None
+        self._stiffness_max_d = None
+        for key in ('energy', 'stiffness', 'stiffness_max'):
+            self._property_base.pop(key, None)
         if callable(interface_energy):
             self._energy_fn = interface_energy
             self._energy_on_device = bool(on_device)
+            self._energy_field = field
             self._interface_energy = 1.0
             self._properties_valid = False
         else:
+            if field is not None:
+                raise ValueError("field needs an energy function")
             self._energy_fn = None
+            self._energy_field = None
             self._interface_energy = self._set_property(interface_energy, 'interface_energy')
+        self._apply_field_factors()
 
 # =====================================================================================
 
@@ -693,17 +722,26 @@ class setup_simulation(setup_io):
             energy varies, that is near junctions. Neither reproduces the
             junction angles of unequal energies on its own, use the 'Source'
             correction with junction weights for that (see
-            `get_junction_weights()`). 'Stiffness' (2D only) replaces the energy
-            by the interface stiffness `gamma + d2gamma/dtheta2`, where theta is
-            the inclination angle, which accounts for the torque from
-            inclination dependent energies (Herring 1951). The case is ignored.
+            `get_junction_weights()`). 'Stiffness' replaces the energy by the
+            interface stiffness, which accounts for the torque from inclination
+            dependent energies (Herring 1951). In 2D the stiffness is the scalar
+            `gamma + d2gamma/dtheta2`, where theta is the inclination angle. In 3D
+            it is the tensor `gamma P + Hess gamma` on the tangent plane, where
+            the Hessian is taken on the unit sphere of normals, and the normal
+            velocity is `mu Gamma : K` with the curvature tensor `K`. This is the
+            divergence of the Cahn-Hoffman vector for a smooth energy. The 3D
+            tensor needs seven extra grid fields and is only formed when the
+            energy function reads its normal argument. The case is ignored.
         """
         af = {'heterogeneous': 'Heterogeneous', 'gradient': 'Gradient', 'stiffness': 'Stiffness'}.get(str(anisotropy_form).lower())
         if af is None:
             raise ValueError("anisotropy_form must be 'Heterogeneous', 'Gradient' or 'Stiffness'")
-        if af == 'Stiffness' and self._ndim != 2:
-            raise ValueError("The 'Stiffness' form is only available in 2D so far")
         self._anisotropy_form = af
+        self._stiffness_d = None
+        self._stiffness_max_d = None
+        if hasattr(self, '_property_base'):
+            self._property_base.pop('stiffness', None)
+            self._property_base.pop('stiffness_max', None)
         self._properties_valid = False if (getattr(self, '_energy_fn', None) is not None) else getattr(self, '_properties_valid', True)
 
 # =====================================================================================
@@ -824,6 +862,91 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
+    def set_field_dependence(self, field: Optional[str], mobility: Optional[Callable] = None,
+                             energy: Optional[Callable] = None) -> None:
+        """
+        Make the interface mobility and energy depend on a scalar field through factors on the grid.
+
+        The mobility and energy set by `set_interface_mobility()` and
+        `set_interface_energy()` (numbers, arrays or functions of the domains and
+        the normal) are multiplied at every grid point by `mobility(u)` and
+        `energy(u)`, where u is the field. For example, an Arrhenius mobility is
+        `mobility=lambda T: torch.exp(-Q / (R * T))` times the prefactor given to
+        `set_interface_mobility()`. The factors are applied again after
+        `do_field_update()`, `do_property_update()` and changes of the properties,
+        so the time step follows the largest product of mobility and energy. A
+        factor on the energy also scales the stiffness of the 'Stiffness' form.
+        The factor does not depend on the normal or on the domains, so it leaves
+        the junction weights unchanged. For a dependence that differs between
+        interfaces, give the property function a fourth argument with the `field`
+        argument of `set_interface_mobility()` or `set_interface_energy()`.
+
+        Parameters
+        ----------
+        field : str or None
+            Name of the scalar field (`add_scalar_field()`), or None to remove the factors.
+        mobility : callable, optional
+            Factor `f(u)` on the mobility, called with the field tensor on the
+            device. It must return a nonnegative tensor or number.
+        energy : callable, optional
+            Factor `f(u)` on the energy, called like `mobility`. It must be positive.
+        """
+        self._restore_property_base()
+        if field is None or (mobility is None and energy is None):
+            self._field_dependence = None
+            return
+        self.get_scalar_field(field)                                    # raises if missing
+        self._field_dependence = (field, mobility, energy)
+        self._apply_field_factors()
+
+# =====================================================================================
+
+    def _restore_property_base(self) -> None:
+        """Put back the properties without the field factors."""
+        for key, attr in (('mobility', '_interface_mobility'), ('energy', '_interface_energy'),
+                          ('stiffness', '_stiffness_d'), ('stiffness_max', '_stiffness_max_d')):
+            if key in self._property_base:
+                setattr(self, attr, self._property_base.pop(key))
+        self._energy_grad_d = None
+
+# =====================================================================================
+
+    def _apply_field_factors(self) -> None:
+        """
+        Multiply the mobility, energy and stiffness by the field factors, keeping the
+        values without factors so that the factors can be applied again when the field changes.
+        """
+        dep = getattr(self, '_field_dependence', None)
+        if dep is None:
+            return
+        name, f_mob, f_en = dep
+        u = self.get_scalar_field(name).get_value_device()
+
+        def factor(fn):
+            v = fn(u)
+            if isinstance(v, torch.Tensor):
+                v = v.to(dtype=self._dtype_gpu)
+                if v.dim() > 0:
+                    v = torch.broadcast_to(v, tuple(self._ndiv))
+            return v
+
+        if f_mob is not None:
+            base = self._property_base.setdefault('mobility', self._interface_mobility)
+            self._interface_mobility = base * factor(f_mob)
+        if f_en is not None:
+            fe = factor(f_en)
+            base = self._property_base.setdefault('energy', self._interface_energy)
+            self._interface_energy = base * fe
+            self._energy_grad_d = None
+            if self._stiffness_d is not None:
+                base = self._property_base.setdefault('stiffness', self._stiffness_d)
+                self._stiffness_d = base * fe
+            if self._stiffness_max_d is not None:
+                base = self._property_base.setdefault('stiffness_max', self._stiffness_max_d)
+                self._stiffness_max_d = base * fe
+
+# =====================================================================================
+
     def _set_property(self, value: Union[float, np.ndarray], name: str) -> Union[float, torch.Tensor]:
         """
         Validate a scalar or field property and move fields to the device.
@@ -846,6 +969,8 @@ class setup_simulation(setup_io):
         Coefficient of the curvature term, mobility times energy (or stiffness).
         """
         if self._anisotropy_form == 'Stiffness' and self._stiffness_d is not None:
+            if self._ndim == 3:
+                return self._interface_mobility * self._stiffness_max_d   # largest eigenvalue, for stability
             return self._interface_mobility * self._stiffness_d
         return self._interface_mobility * self._interface_energy
 
@@ -1274,6 +1399,8 @@ class setup_simulation(setup_io):
         mg = self._get_reduced_mobility()
         if not isinstance(mg, torch.Tensor) and mg == 0.0:
             return torch.zeros_like(phi)                    # pure advection
+        if self._anisotropy_form == 'Stiffness' and self._ndim == 3 and self._stiffness_d is not None:
+            return self.get_stiffness_flow_term(phi, self._stiffness_d).mul_(self._interface_mobility)
         if self._curvature_form == 'Laplacian':
             term = self.get_laplacian(phi)
         else:
@@ -1375,30 +1502,41 @@ class setup_simulation(setup_io):
 # =====================================================================================
 
     def _eval_pair_function(self, fn: Callable, a: np.ndarray, b: np.ndarray, n: np.ndarray,
-                            on_device: bool = False) -> np.ndarray:
+                            on_device: bool = False, index: Optional[np.ndarray] = None) -> np.ndarray:
         """
         Evaluate an interface energy or mobility function `fn(domain_a, domain_b, normal)`.
 
         If the function never reads its normal argument, it is evaluated once
         for each distinct pair of domains and the values are spread to all
         points. Otherwise it is evaluated at every point. With `on_device`, the
-        function receives torch tensors on the computing device.
+        function receives torch tensors on the computing device. A function
+        given with a scalar field receives the field values at the grid points
+        `index` (flat indices) as a fourth argument.
         """
         a = np.asarray(a)
         b = np.asarray(b)
         n = np.asarray(n)
+        field = self._energy_field if fn is self._energy_fn else (self._mobility_field if fn is self._mobility_fn else None)
+        u = None
+        if field is not None:
+            if index is None:
+                raise RuntimeError("the grid points are needed to pass the field to the function")
+            u = self.get_scalar_field(field).get_value_device().reshape(-1)[
+                torch.as_tensor(np.asarray(index), dtype=torch.int64, device=self._device)]
+            u = u.double() if on_device else u.double().cpu().numpy()
 
         def call(aa, bb, nn):
             if on_device:
                 dev = self._device
-                out = fn(torch.as_tensor(aa, dtype=torch.int64, device=dev), torch.as_tensor(bb, dtype=torch.int64, device=dev),
-                         torch.as_tensor(nn, dtype=torch.float64, device=dev))
+                args = [torch.as_tensor(aa, dtype=torch.int64, device=dev), torch.as_tensor(bb, dtype=torch.int64, device=dev),
+                        torch.as_tensor(nn, dtype=torch.float64, device=dev)]
+                out = fn(*args) if u is None else fn(*args, u)
                 out = out.detach().double().cpu().numpy() if isinstance(out, torch.Tensor) else out
             else:
-                out = fn(aa, bb, nn)
+                out = fn(aa, bb, nn) if u is None else fn(aa, bb, nn, u)
             return np.asarray(out, dtype=float) * np.ones(aa.size)
 
-        if a.size > 64 and not _reads_argument(fn, 2):
+        if u is None and a.size > 64 and not _reads_argument(fn, 2):
             key = a.astype(np.int64) * (int(max(a.max(), b.max())) + 1) + b
             _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
             return call(a[first], b[first], n[first])[inverse.reshape(-1)]
@@ -1512,7 +1650,7 @@ class setup_simulation(setup_io):
         def pair_energy(r, s):
             n = n_np[:, r] - n_np[:, s]
             n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1.0e-12)
-            return self._eval_pair_function(self._energy_fn, dom[:, r], dom[:, s], n, self._energy_on_device)
+            return self._eval_pair_function(self._energy_fn, dom[:, r], dom[:, s], n, self._energy_on_device, idx)
         g01, g02, g12 = pair_energy(0, 1), pair_energy(0, 2), pair_energy(1, 2)
         e = np.stack([g01 + g02 - g12, g01 + g12 - g02, g02 + g12 - g01], axis=1) / 2.0
         e_mean = np.mean(e, axis=1, keepdims=True)
@@ -1690,6 +1828,63 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
+    def _get_stiffness_tensor(self, near: torch.Tensor, a: np.ndarray, b: np.ndarray, n: np.ndarray,
+                              gamma: np.ndarray, on_device: bool, index: Optional[np.ndarray] = None) -> tuple:
+        """
+        3D interface stiffness tensor `gamma P + Hess gamma` at the interface points, extended to the grid.
+
+        The Hessian of the energy on the unit sphere of normals is found by
+        central differences along great circles through the normal, in two
+        tangent directions and the two diagonals between them. Eigenvalues
+        below `0.05 gamma`, where the anisotropy makes the problem ill posed, are
+        raised to `0.05 gamma`. Returns the six Cartesian components (xx, yy, zz,
+        xy, xz, yz) as one tensor and the largest eigenvalue, both on the grid,
+        or None for both when the energy does not depend on the normal.
+        """
+        if not _reads_argument(self._energy_fn, 2):
+            return None, None
+        n = n / np.linalg.norm(n, axis=1, keepdims=True)
+        # Tangent basis t1, t2 from the coordinate axis least aligned with n
+        e = np.zeros_like(n)
+        e[np.arange(n.shape[0]), np.argmin(np.abs(n), axis=1)] = 1.0
+        t1 = e - np.sum(e * n, axis=1, keepdims=True) * n
+        t1 /= np.linalg.norm(t1, axis=1, keepdims=True)
+        t2 = np.cross(n, t1)
+        dth = 0.05
+        c, s_ = np.cos(dth), np.sin(dth)
+
+        def second(u):
+            gp = self._eval_pair_function(self._energy_fn, a, b, c * n + s_ * u, on_device, index)
+            gm = self._eval_pair_function(self._energy_fn, a, b, c * n - s_ * u, on_device, index)
+            return (gp - 2.0 * gamma + gm) / dth ** 2
+
+        h11 = second(t1)
+        h22 = second(t2)
+        h12 = 0.5 * (second((t1 + t2) / np.sqrt(2.0)) - second((t1 - t2) / np.sqrt(2.0)))
+        s11, s22, s12 = gamma + h11, gamma + h22, h12
+        # Eigenvalues of the 2x2 tangent tensor, raised to 0.05 gamma where small or negative
+        mean = 0.5 * (s11 + s22)
+        rad = np.sqrt((0.5 * (s11 - s22)) ** 2 + s12 ** 2)
+        lam1, lam2 = mean + rad, mean - rad
+        floor = 0.05 * gamma
+        low = lam2 < floor
+        if np.any(low):
+            print(f"Warning: negative or small interface stiffness at {int(low.sum())} points was raised to 0.05 gamma (the anisotropy makes the problem ill posed there)")
+            ang = 0.5 * np.arctan2(2.0 * s12, s11 - s22)          # direction of the largest eigenvalue
+            v1 = np.cos(ang)[:, None] * t1 + np.sin(ang)[:, None] * t2
+            v2 = -np.sin(ang)[:, None] * t1 + np.cos(ang)[:, None] * t2
+            lam1, lam2 = np.maximum(lam1, floor), np.maximum(lam2, floor)
+            t1, t2 = v1, v2
+            s11, s22, s12 = lam1, lam2, np.zeros_like(lam1)
+        comps = []
+        for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)):
+            comps.append(s11 * t1[:, i] * t1[:, j] + s22 * t2[:, i] * t2[:, j]
+                         + s12 * (t1[:, i] * t2[:, j] + t2[:, i] * t1[:, j]))
+        tensor = torch.stack([self._extend_to_grid(near, v).to(self._dtype_gpu) for v in comps])
+        return tensor, self._extend_to_grid(near, lam1)
+
+# =====================================================================================
+
     def _get_nearest_map(self, index: np.ndarray) -> torch.Tensor:
         """
         For every grid point, the position in `index` (flat grid indices) of the nearest listed point.
@@ -1837,7 +2032,7 @@ class setup_simulation(setup_io):
         `set_interface_energy()` and `set_interface_mobility()` are evaluated at
         the interface points and extended to the whole grid, and so are the
         stored energy differences given by `set_stored_energy()`. With the
-        'Stiffness' form, the interface stiffness is evaluated as well, by finite
+        'Stiffness' form, the interface stiffness is evaluated as well (a tensor in 3D), by finite
         differences of the energy with respect to the inclination angle. Call it
         at regular intervals, for example together with `do_reinitialization()`.
         It is called automatically by `do_step_update()` when the fields are
@@ -1856,20 +2051,25 @@ class setup_simulation(setup_io):
             return
         near = self._get_nearest_map(idx)                # found once, used by every property
         if self._mobility_fn is not None:
-            self._interface_mobility = self._extend_to_grid(near, self._eval_pair_function(self._mobility_fn, a, b, n, self._mobility_on_device))
+            self._property_base.pop('mobility', None)
+            self._interface_mobility = self._extend_to_grid(near, self._eval_pair_function(self._mobility_fn, a, b, n, self._mobility_on_device, idx))
         if self._energy_fn is not None:
             self._junction_weights = None
             on_dev = self._energy_on_device
-            gamma = self._eval_pair_function(self._energy_fn, a, b, n, on_dev)
+            for key in ('energy', 'stiffness', 'stiffness_max'):
+                self._property_base.pop(key, None)
+            gamma = self._eval_pair_function(self._energy_fn, a, b, n, on_dev, idx)
             self._interface_energy = self._extend_to_grid(near, gamma)
             self._energy_grad_d = None
-            if self._anisotropy_form == 'Stiffness':
+            if self._anisotropy_form == 'Stiffness' and self._ndim == 3:
+                self._stiffness_d, self._stiffness_max_d = self._get_stiffness_tensor(near, a, b, n, gamma, on_dev, idx)
+            elif self._anisotropy_form == 'Stiffness':
                 dth = 0.05
                 c, s_ = np.cos(dth), np.sin(dth)
                 n_p = np.stack([c * n[:, 0] - s_ * n[:, 1], s_ * n[:, 0] + c * n[:, 1]], axis=1)
                 n_m = np.stack([c * n[:, 0] + s_ * n[:, 1], -s_ * n[:, 0] + c * n[:, 1]], axis=1)
-                stiffness = gamma + (self._eval_pair_function(self._energy_fn, a, b, n_p, on_dev) - 2.0 * gamma
-                                     + self._eval_pair_function(self._energy_fn, a, b, n_m, on_dev)) / dth ** 2
+                stiffness = gamma + (self._eval_pair_function(self._energy_fn, a, b, n_p, on_dev, idx) - 2.0 * gamma
+                                     + self._eval_pair_function(self._energy_fn, a, b, n_m, on_dev, idx)) / dth ** 2
                 low = stiffness < 0.05 * gamma
                 if np.any(low):
                     print(f"Warning: negative or small interface stiffness at {int(low.sum())} points was raised to 0.05 gamma (the anisotropy makes the problem ill posed there)")
@@ -1878,6 +2078,7 @@ class setup_simulation(setup_io):
         if self._stored_energy is not None:
             self._stored_maps = self._get_stored_energy_maps(nb, near, dm)
         del near
+        self._apply_field_factors()
         self._properties_valid = True
         if self._verbose:
             print(f'Property update at {idx.size} interface points: {time.time() - tstart:.3f} s')
@@ -3037,6 +3238,277 @@ class setup_simulation(setup_io):
             print(f'Recoloring moved {moved} domains in {time.time() - tstart:.3f} s, {self._phi_d.shape[0]} fields in use')
         return moved
 
+# =====================================================================================
+
+    def add_domain(self, coordinates: Union[Sequence[float], np.ndarray], radius: float,
+                   orientations: Optional[np.ndarray] = None, reinitialize: bool = True) -> np.ndarray:
+        """
+        Add new mobile domains, such as nuclei, as discs (2D) or spheres (3D).
+
+        Each new domain gets the exact signed distance to its disc or sphere,
+        honoring periodic boundaries, and is cut out of the mobile domains it
+        overlaps. With coloring, a new domain is placed in an existing field
+        that has no domain within `band_width` plus two grid spacings of it, or
+        in a new field if there is none, so the number of fields grows only when
+        needed. Domains added in one call are placed one after the other, so
+        they can share a field when they lie far enough apart. Without coloring,
+        every new domain gets a new field. The new domains get the IDs
+        following the largest existing ID, are mobile and have zero stored
+        energy unless `set_stored_energy()` gives them another value. Call
+        `do_property_update()` afterwards when interface properties or stored
+        energies depend on the domains.
+
+        The function can be called at any time during a run, for example to add
+        nuclei at a given rate. Disc or sphere radii should be at least a few
+        grid spacings, since smaller domains are not resolved by the grid.
+
+        Parameters
+        ----------
+        coordinates : array_like, shape (n, ndim) or (ndim,)
+            Centers of the new domains. The number of rows is the number of
+            domains and the number of columns must equal the grid dimension.
+        radius : float
+            Radius of the discs or spheres.
+        orientations : ndarray, optional
+            Orientations of the new domains, required when orientations have been
+            set by `set_domain_orientations()`. Shape (n,) of angles in 2D and
+            (n, 3, 3) of orientation matrices in 3D, in the convention used there.
+        reinitialize : bool, optional
+            Reinitialize the fields that were changed (default True).
+
+        Returns
+        -------
+        new_ids : ndarray of int, shape (n,)
+            IDs of the new domains, in the order of `coordinates`.
+
+        Raises
+        ------
+        ValueError
+            If the coordinates do not match the grid dimension or lie outside the
+            grid, if the radius is not positive, if two new domains overlap, if a
+            new domain overlaps an immobile domain, or if orientations are missing
+            or of the wrong shape.
+        """
+        if self._phi_d is None:
+            raise RuntimeError("No level set fields set, call set_phi() first")
+        centers = np.atleast_2d(np.asarray(coordinates, dtype=float))
+        if centers.ndim != 2 or centers.shape[1] != self._ndim:
+            raise ValueError(f"coordinates must have shape (n, {self._ndim}) for a {self._ndim}D grid, got {np.shape(coordinates)}")
+        radius = float(radius)
+        if not radius > 0.0:
+            raise ValueError(f"radius must be positive, got {radius}")
+        n_new = centers.shape[0]
+        size = np.asarray(self._domain_size, dtype=float)
+        outside = np.flatnonzero(np.any((centers < 0.0) | (centers > size), axis=1))
+        if outside.size:
+            raise ValueError(f"Centers {outside.tolist()} lie outside the grid")
+        periodic = np.asarray(self.get_periodic())
+        # Overlap among the new domains, with minimum image distances along periodic axes
+        if n_new > 1:
+            diff = centers[:, None, :] - centers[None, :, :]
+            diff = np.where(periodic, diff - size * np.round(diff / size), diff)
+            dist = np.sqrt(np.sum(diff ** 2, axis=2))
+            i, j = np.nonzero(np.triu(dist < 2.0 * radius, k=1))
+            if i.size:
+                raise ValueError(f"New domains overlap, pairs {list(zip(i.tolist(), j.tolist()))[:10]}")
+        if self._domain_orientations is not None:
+            if orientations is None:
+                raise ValueError("Orientations have been set, so orientations of the new domains are required")
+            orientations = np.asarray(orientations, dtype=float)
+            if orientations.shape[0] != n_new or orientations.shape[1:] != self._domain_orientations.shape[1:]:
+                raise ValueError(f"orientations must have shape ({n_new}, {', '.join(str(s) for s in self._domain_orientations.shape[1:])})")
+        band = self._get_band_distance()
+        if band is None:
+            band = 6.0 * float(np.max(self._ddiv))
+        h = float(np.max(self._ddiv))
+        gap = band + 2.0 * h
+        reach = radius + max(gap, band)
+        # The previous domain map is needed to label the new domains in shared fields
+        if self._domain_map_prev is None:
+            self.get_domain_map()
+        prev = self._domain_map_prev.copy()
+
+        def window(c):
+            """Grid indices and distances to c of the points within reach, one array per axis."""
+            idx, offs = [], []
+            for a in range(self._ndim):
+                d = float(self._ddiv[a])
+                n = int(self._ndiv[a])
+                lo, hi = int(np.floor((c[a] - reach) / d - 0.5)), int(np.ceil((c[a] + reach) / d - 0.5))
+                i = np.arange(lo, hi + 1)
+                x = (i + 0.5) * d - c[a]
+                if periodic[a]:
+                    i = np.mod(i, n)
+                    if hi - lo + 1 > n:  # the window wraps onto itself, keep each index once
+                        x = x - n * d * np.round(x / (n * d))
+                        i, first = np.unique(i, return_index=True)
+                        x = x[first]
+                else:
+                    keep = (i >= 0) & (i < n)
+                    i, x = i[keep], x[keep]
+                idx.append(i)
+                offs.append(x)
+            grids = np.meshgrid(*offs, indexing='ij')
+            return idx, np.sqrt(sum(g ** 2 for g in grids))
+
+        imm_fields = np.flatnonzero(~self._field_mobile)
+        new_ids = int(self._domain_ids.max()) + 1 + np.arange(n_new)
+        windows = []
+        for c in centers:
+            idx, dist = window(c)
+            I = tuple(torch.as_tensor(g, device=self._device).reshape([-1 if b == a else 1 for b in range(self._ndim)])
+                      for a, g in enumerate(idx))
+            if imm_fields.size:
+                inside = torch.as_tensor(dist <= radius, device=self._device)
+                vals = self._phi_d[torch.as_tensor(imm_fields, device=self._device)][(slice(None),) + I]
+                if bool(((vals > 0) & inside).any()):
+                    raise ValueError(f"The new domain at {c.tolist()} overlaps an immobile domain")
+            windows.append((idx, I, dist))
+
+        changed = set()
+        new_fields = np.empty(n_new, dtype=np.int64)
+        for m, (idx, I, dist) in enumerate(windows):
+            dist_d = self.to_device(dist)
+            nucleus = torch.clamp(radius - dist_d, -band, band)
+            # A field is free if none of its domains lies within the gap of the new domain
+            near = dist_d <= radius + gap
+            target = None
+            for k in (np.flatnonzero(self._field_mobile) if self._use_coloring else []):
+                if not bool((self._phi_d[int(k)][I][near] > 0).any()):
+                    target = int(k)
+                    break
+            if target is None:
+                target = self._phi_d.shape[0]
+                self._append_field(-band)
+            # Cut the new domain out of the mobile fields it overlaps
+            inside = dist_d < radius + band
+            for k in np.flatnonzero(self._field_mobile):
+                k = int(k)
+                if k == target:
+                    continue
+                vals = self._phi_d[k][I]
+                if bool((vals[inside] > -band).any()):
+                    self._phi_d[k][I] = torch.minimum(vals, -nucleus)
+                    changed.add(k)
+            self._phi_d[target][I] = torch.maximum(self._phi_d[target][I], nucleus)
+            changed.add(target)
+            new_fields[m] = target
+            prev[np.ix_(*idx)] = np.where(dist <= radius, new_ids[m], prev[np.ix_(*idx)])
+
+        # Register the new domains and drop the caches that depend on the domain set
+        self._domain_ids = np.concatenate([self._domain_ids, new_ids])
+        self._domain_field = np.concatenate([self._domain_field, new_fields])
+        self._domain_mobile = np.concatenate([self._domain_mobile, np.ones(n_new, dtype=bool)])
+        self._update_field_mobile()
+        if self._domain_orientations is not None:
+            self._domain_orientations = np.concatenate([self._domain_orientations, orientations])
+            self._domain_orientations_d = None
+        if self._source_weights is not None:
+            self._source_weights = np.concatenate([self._source_weights, np.ones(n_new)])
+            self._source_weight_maps = None
+        self._domain_map_prev = prev
+        self._junction_weights = None
+        self._pinned_values = None
+        self._invalidate_stored_maps()
+        if reinitialize and changed:
+            self.do_reinitialization(fields=sorted(changed))
+        return new_ids
+
+# =====================================================================================
+
+    def add_scalar_field(self, name: str, value: Any = 0.0, capacity: Any = 1.0, conductivity: Any = 1.0,
+                         source: Any = 0.0, time_scheme: str = 'Implicit', tolerance: float = 1.0e-8,
+                         max_iterations: int = 2000, preconditioner: str = 'Multigrid') -> ScalarField:
+        """
+        Add a scalar field, such as temperature or concentration, on the grid.
+
+        The field follows `c du/dt = div(k grad u) + Q` (see `pylset_field.ScalarField`)
+        and starts at the current time. Advance it with `do_field_update()`.
+        Boundary conditions are set on the returned field with `set_bc()`. Faces of
+        axes that are periodic for the level sets are periodic, the others are
+        insulated ('Neumann' with zero flux) until set otherwise.
+
+        Parameters
+        ----------
+        name : str
+            Name of the field, used by `get_scalar_field()`.
+        value : float, ndarray or callable, optional
+            Initial value, a number, an array of shape `ndiv` or a function of the
+            cell center coordinates.
+        capacity : float, ndarray or callable, optional
+            Capacity c, a number, an array or a function of the field `f(u)`.
+        conductivity : float, ndarray or callable, optional
+            Conductivity k, given like the capacity.
+        source : float, ndarray or callable, optional
+            Volumetric source Q, a number, an array or a function `f(x, y, t)` or
+            `f(x, y, z, t)` of the coordinates and the time.
+        time_scheme : str, optional
+            'Implicit' (default), 'Crank-Nicolson', 'Explicit' or 'Steady'.
+        tolerance : float, optional
+            Relative residual of the conjugate gradient iterations.
+        max_iterations : int, optional
+            Largest number of conjugate gradient iterations per update.
+        preconditioner : str, optional
+            'Multigrid' (default) or 'Jacobi'.
+
+        Returns
+        -------
+        field : ScalarField
+            The new field.
+
+        Raises
+        ------
+        ValueError
+            If a field of the same name exists.
+        """
+        if name in self._scalar_fields:
+            raise ValueError(f"A scalar field named {name!r} exists already")
+        field = ScalarField(self, name, value=value, capacity=capacity, conductivity=conductivity, source=source,
+                            time_scheme=time_scheme, tolerance=tolerance, max_iterations=max_iterations,
+                            preconditioner=preconditioner)
+        self._scalar_fields[name] = field
+        return field
+
+# =====================================================================================
+
+    def get_scalar_field(self, name: str) -> ScalarField:
+        """
+        Get a scalar field by name.
+
+        Parameters
+        ----------
+        name : str
+            Name given in `add_scalar_field()`.
+
+        Returns
+        -------
+        field : ScalarField
+            The field.
+        """
+        if name not in self._scalar_fields:
+            raise KeyError(f"No scalar field named {name!r}, the fields are {list(self._scalar_fields)}")
+        return self._scalar_fields[name]
+
+# =====================================================================================
+
+    def do_field_update(self) -> None:
+        """
+        Advance all scalar fields to the current time of the level sets.
+
+        Each field is advanced by one step from its own time to the time of the
+        simulation, so the fields can be updated every step or every few steps.
+        With the default implicit scheme a step of any length is stable. A
+        'Steady' field is also solved at the first call, before the time has
+        advanced. The field factors of `set_field_dependence()` are then applied.
+        """
+        for field in self._scalar_fields.values():
+            dt = self._time - field.get_time()
+            if dt > 0.0 or (field.get_time_scheme() == 'Steady' and not field._solved):
+                field.do_update(max(dt, 0.0))
+        self._apply_field_factors()
+
+# =====================================================================================
+
     def get_domain_volumes(self) -> Dict[int, float]:
         """
         Get the volume (area in 2D) of every domain present in the domain map.
@@ -3058,6 +3530,9 @@ class setup_simulation(setup_io):
         Release the level set fields and free GPU memory.
         """
         self._phi_d = None
+        self._scalar_fields = {}
+        self._field_dependence = None
+        self._property_base = {}
         self._mirror_index_cache = {}
         if self._device.type == 'cuda':
             torch.cuda.empty_cache()

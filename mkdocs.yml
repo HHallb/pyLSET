@@ -1,6 +1,6 @@
 # pyLSET Documentation Configuration
 site_name: pyLSET Documentation
-site_description: A Python Package for Level Set Simulations of Microstructure Evolution
+site_description: A Python Package for Level Set Simulations
 site_author: H. Hallberg
 site_url: https://HHallb.github.io/pyLSET/
 
@@ -145,6 +145,7 @@ nav:
       - Class pylset_pre: api/pylset_pre.md
       - Class pylset_io: api/pylset_io.md
       - Class pylset: api/pylset.md
+      - Class ScalarField: api/pylset_field.md
 
 # Additional settings
 extra:

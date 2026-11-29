@@ -302,8 +302,7 @@ class test_evolution(unittest.TestCase):
         self.assertEqual(sim._anisotropy_form, 'Stiffness')
         with self.assertRaises(ValueError):
             sim.set_curvature_form('Partial')
-        with self.assertRaises(ValueError):
-            make_sim([8.0, 8.0, 8.0], [8, 8, 8], anisotropy_form='Stiffness')
+        self.assertEqual(make_sim([8.0, 8.0, 8.0], [8, 8, 8], anisotropy_form='Stiffness')._anisotropy_form, 'Stiffness')
         sim.set_contact_condition(None)
         self.assertEqual(sim._contact_condition, 'None')
         with self.assertRaises(ValueError):
@@ -698,6 +697,56 @@ class test_interface_properties(unittest.TestCase):
         th = np.degrees(np.arctan2(c[:, 1], c[:, 0])) % 90.0
         self.assertGreater(r[(th < 5) | (th > 85)].mean() - r[np.abs(th - 45.0) < 5].mean(), 1.0)
 
+    def test_stiffness_flow_term(self):
+        # With Gamma = P (or the identity) the stiffness term is the curvature flow term
+        sim = make_sim([24.0, 24.0, 24.0], [24, 24, 24])
+        x = [torch.as_tensor(v, dtype=TEST_DTYPE, device=sim.get_device()) for v in sim.get_meshgrid()]
+        f = 8.0 - torch.sqrt((x[0] - 12.3) ** 2 + (x[1] - 11.8) ** 2 + (1.3 * (x[2] - 12.1)) ** 2)
+        g = sim.get_gradient(f)
+        norm = torch.sqrt(g[0] ** 2 + g[1] ** 2 + g[2] ** 2)
+        n = [gi / norm for gi in g]
+        proj = torch.stack([1 - n[0] ** 2, 1 - n[1] ** 2, 1 - n[2] ** 2, -n[0] * n[1], -n[0] * n[2], -n[1] * n[2]])
+        ident = torch.stack([torch.ones_like(f)] * 3 + [torch.zeros_like(f)] * 3)
+        ref = sim.get_curvature_flow_term(f)
+        tol = 1.0e-10 if TEST_DTYPE == torch.float64 else 1.0e-4
+        for gam in (proj, ident):
+            self.assertLess(float(torch.max(torch.abs(sim.get_stiffness_flow_term(f, gam) - ref))), tol)
+
+    def test_wulff_shape_3d(self):
+        # gamma = 1 + eps (nx^4 + ny^4 + nz^4) and mu = gamma: a Wulff shape of size r has
+        # weighted mean curvature 2/r, so it shrinks self-similarly with r^2 = r0^2 - 4 t.
+        eps = 0.2
+        gamma = lambda a, b, n: 1.0 + eps * np.sum((n / np.linalg.norm(n, axis=1, keepdims=True)) ** 4, axis=1)
+        i = np.arange(6000) + 0.5
+        z = 1.0 - 2.0 * i / i.size
+        az = np.pi * (1.0 + 5 ** 0.5) * i
+        nk = np.stack([np.sqrt(1 - z * z) * np.cos(az), np.sqrt(1 - z * z) * np.sin(az), z], axis=1)
+        nk = nk / gamma(None, None, nk)[:, None]
+        gauge = lambda p: np.max(p @ nk.T, axis=1)          # Wulff shape of size r is gauge <= r
+        w = nk / np.linalg.norm(nk, axis=1, keepdims=True)
+        vol_unit = 4.0 * np.pi * np.mean(gauge(w) ** -3.0) / 3.0
+        sim = make_sim([48.0, 48.0, 48.0], [48, 48, 48], anisotropy_form='Stiffness')
+        c0 = np.array([24.2, 23.9, 24.1])
+        p = np.stack([v.ravel() for v in sim.get_meshgrid()], axis=1) - c0
+        sim.set_phi(sim.do_sdf(np.where(gauge(p) <= 15.0, 1, 2).reshape(48, 48, 48)))
+        sim.set_interface_energy(gamma)
+        sim.set_interface_mobility(gamma)
+        times, r2 = [], []
+        while sim.get_time() < 24.0:
+            sim.do_step_update()
+            sim.do_interaction_correction()
+            if sim.get_step() % 20 == 0:
+                sim.do_reinitialization()
+                sim.do_property_update()
+                if sim.get_time() > 4.0:
+                    times.append(sim.get_time())
+                    r2.append((sim.get_smooth_volume(sim.get_phi()[0]) / vol_unit) ** (2.0 / 3.0))
+        self.assertLess(abs(np.polyfit(times, r2, 1)[0] / -4.0 - 1.0), 0.03)
+        from skimage import measure
+        verts = measure.marching_cubes(sim.get_phi()[0], 0.0)[0] + 0.5 - c0     # cell centered grid points
+        g = gauge(verts)
+        self.assertLess(np.std(g) / np.mean(g), 0.01)
+
     def test_neumann_contact_angle(self):
         # A grain boundary meeting an immobile substrate turns to 90 degrees
         angles = {}
@@ -820,6 +869,66 @@ class test_stored_energy(unittest.TestCase):
         after = sim.get_domain_volumes()
         self.assertEqual(after[99], before[99])
         self.assertLess(abs(after[1] - before[1]), 0.5 * 16)
+
+
+class test_add_domain(unittest.TestCase):
+
+    def test_add_domain_2d(self):
+        for coloring in (False, True):
+            sim = make_sim([128.0, 128.0], [128, 128], use_coloring=coloring)
+            sim.set_phi(sim.do_sdf(sim.do_voronoi_labels(30, seed=3)))
+            n_fields = sim.get_phi().shape[0]
+            centers = [[20.0, 20.0], [90.0, 70.0], [2.0, 126.0]]  # the last one wraps across the corner
+            ids = sim.add_domain(centers, 6.0)
+            self.assertEqual(ids.tolist(), [31, 32, 33])
+            vol = sim.get_domain_volumes()
+            for d in ids:
+                self.assertAlmostEqual(vol[int(d)] / (np.pi * 36.0), 1.0, delta=0.03)
+            self.assertEqual(sim.get_void_overlap()[0], 0.0)
+            self.assertAlmostEqual(sum(vol.values()), 128.0 * 128.0)
+            fields = sim.get_domain_field()[-3:]
+            if coloring:
+                self.assertTrue((fields < n_fields).any())  # a free existing field is reused
+            else:
+                self.assertEqual(sim.get_phi().shape[0], n_fields + 3)
+
+    def test_add_domain_errors(self):
+        sim = make_sim([64.0, 64.0], [64, 64], bc_x='Mirror', bc_y='Mirror')
+        x, _ = sim.get_meshgrid()
+        sim.set_phi(sim.do_sdf(np.where(x < 48.0, 1, 2), immobile_ids=[2]))
+        for coords, radius in (([[20.0, 20.0], [25.0, 20.0]], 4.0), ([[20.0, 20.0, 5.0]], 4.0),
+                               ([[70.0, 20.0]], 4.0), ([[46.0, 20.0]], 4.0), ([[20.0, 20.0]], 0.0)):
+            with self.assertRaises(ValueError):
+                sim.add_domain(coords, radius)
+        self.assertEqual(sim.get_domain_ids().tolist(), [1, 2])
+
+    def test_nucleus_follows_radius_equation(self):
+        # A nucleus added to a matrix with stored energy grows as dR/dt = mu (dE - gamma / R)
+        from scipy.integrate import solve_ivp
+        sim = make_sim([64.0, 64.0], [64, 64])
+        sim.set_phi(sim.do_sdf(np.ones((64, 64), dtype=np.int32)))
+        dE = 0.1
+        nucleus = int(sim.add_domain([32.0, 32.0], 14.0)[0])
+        sim.set_stored_energy({1: dE, nucleus: 0.0})
+        k = int(sim.get_domain_field()[-1])
+        r0 = np.sqrt(sim.get_smooth_area(sim.get_phi()[k]) / np.pi)
+        self.assertAlmostEqual(r0, 14.0, delta=0.1)
+        rec = test_stored_energy.advance(sim, 60.0, record=lambda s: np.sqrt(s.get_smooth_area(s.get_phi()[k]) / np.pi))
+        t, r = np.array(rec).T
+        exact = solve_ivp(lambda _, y: [dE - 1.0 / y[0]], [0.0, t[-1]], [r0], t_eval=t, rtol=1e-9).y[0]
+        self.assertLess(np.max(np.abs(r - exact)), 0.3)
+
+    def test_add_domain_3d(self):
+        sim = make_sim([40.0, 40.0, 40.0], [40, 40, 40])
+        sim.set_phi(sim.do_sdf(sim.do_voronoi_labels(6, seed=1)))
+        sim.set_domain_orientations(np.tile(np.eye(3), (6, 1, 1)))
+        with self.assertRaises(ValueError):
+            sim.add_domain([[1.0, 1.0, 1.0]], 8.0)  # orientations are required
+        d = int(sim.add_domain([[1.0, 1.0, 1.0]], 8.0, orientations=np.eye(3)[None])[0])
+        k = int(sim.get_domain_field()[-1])
+        self.assertAlmostEqual(sim.get_smooth_volume(sim.get_phi()[k]) / (4.0 / 3.0 * np.pi * 512.0), 1.0, delta=0.02)
+        self.assertEqual(sim.get_domain_orientations().shape, (7, 3, 3))
+        self.assertGreater(sim.get_domain_volumes()[d], 0.95 * 4.0 / 3.0 * np.pi * 512.0)
 
 
 class test_coloring(unittest.TestCase):
@@ -1177,6 +1286,300 @@ class test_mesh(unittest.TestCase):
             self.assertEqual(grid.GetNumberOfCells(), len(mesh['cells']))
             self.assertEqual(grid.GetCellType(0), vtk.VTK_TETRA)
             self.assertIsNotNone(grid.GetCellData().GetArray('domain_id'))
+
+
+class test_scalar_field(unittest.TestCase):
+
+    TOL = 1.0e-12 if TEST_DTYPE == torch.float64 else 1.0e-6
+
+    def slab(self, n=32, **kwargs):
+        # Quasi 1D slab along x, periodic along y
+        sim = make_sim([1.0, 4.0 / n], [n, 4], bc_x='Mirror')
+        return sim, sim.get_coordinates(0), sim.add_scalar_field('u', tolerance=self.TOL, **kwargs)
+
+    def test_steady_face_conditions(self):
+        # Linear profiles are exact for Dirichlet, Robin and Neumann faces and for two layers
+        sim, x, f = self.slab(time_scheme='Steady', conductivity=2.0)
+        f.set_bc('x-', 'Dirichlet', 1.0); f.set_bc('x+', 'Robin', 5.0, coefficient=3.0)
+        f.do_update(1.0)
+        np.testing.assert_allclose(f.get_value()[:, 0], 1.0 + 4.0 * 3.0 * x / (2.0 + 3.0), atol=1e3 * EXACT_TOL)
+        sim, x, f = self.slab(time_scheme='Steady', conductivity=2.0)
+        f.set_bc('x-', 'Neumann', 4.0); f.set_bc('x+', 'Dirichlet', 1.0)
+        f.do_update(1.0)
+        np.testing.assert_allclose(f.get_value()[:, 0], 1.0 + 2.0 * (1.0 - x), atol=1e3 * EXACT_TOL)
+        sim, x, f = self.slab(time_scheme='Steady')
+        f.set_conductivity(np.where(sim.get_meshgrid()[0] < 0.5, 1.0, 4.0))
+        f.set_bc('x-', 'Dirichlet', 0.0); f.set_bc('x+', 'Dirichlet', 1.0)
+        f.do_update(1.0)
+        q = 1.0 / (0.5 + 0.5 / 4.0)                         # flux through both layers in series
+        np.testing.assert_allclose(f.get_value()[:, 0], np.where(x < 0.5, q * x, 0.5 * q + q * (x - 0.5) / 4.0),
+                                   atol=1e3 * EXACT_TOL)
+
+    def test_steady_source_order(self):
+        # u'' = -2 with u = 0 at both faces gives x (1 - x), with second order errors
+        err = []
+        for n in (16, 32):
+            sim, x, f = self.slab(n, time_scheme='Steady', source=2.0)
+            f.set_bc('x-', 'Dirichlet', 0.0); f.set_bc('x+', 'Dirichlet', 0.0)
+            f.do_update(1.0)
+            err.append(np.abs(f.get_value()[:, 0] - x * (1.0 - x)).max())
+        self.assertAlmostEqual(err[0] / err[1], 4.0, delta=0.2)
+
+    def test_transient_decay(self):
+        # A sine mode between two Dirichlet faces decays as exp(-pi^2 t)
+        def error(scheme, nt):
+            sim, x, f = self.slab(128, time_scheme=scheme, value=lambda X, Y: torch.sin(np.pi * X) + 0.0 * Y)
+            f.set_bc('x-', 'Dirichlet', 0.0); f.set_bc('x+', 'Dirichlet', 0.0)
+            for _ in range(nt):
+                f.do_update(0.05 / nt)
+            return np.abs(f.get_value()[:, 0] - np.sin(np.pi * x) * np.exp(-np.pi ** 2 * 0.05)).max()
+        e10, e20 = error('Implicit', 10), error('Implicit', 20)
+        self.assertAlmostEqual(e10 / e20, 2.0, delta=0.1)   # first order in time
+        self.assertLess(error('Crank-Nicolson', 10), 0.02 * e10)
+        self.assertLess(error('Explicit', 1), 1.0e-4)
+
+    def test_gaussian_pulse_3d(self):
+        # A Gaussian in a periodic box keeps its integral and its variance grows by 2 k t / c per axis
+        sim = make_sim([32.0] * 3, [32] * 3)
+        g = lambda X, Y, Z: torch.exp(-((X - 16) ** 2 + (Y - 16) ** 2 + (Z - 16) ** 2) / (2 * 4.0))
+        f = sim.add_scalar_field('u', value=g, capacity=2.0, conductivity=3.0, time_scheme='Crank-Nicolson',
+                                 tolerance=self.TOL)
+        m0 = f.get_value().sum()
+        for _ in range(8):
+            f.do_update(0.5)
+        u = f.get_value()
+        self.assertAlmostEqual(u.sum() / m0, 1.0, delta=1e2 * EXACT_TOL)
+        x = sim.get_coordinates(0)
+        var = (u.sum(axis=(1, 2)) * (x - 16.0) ** 2).sum() / u.sum()
+        self.assertAlmostEqual(var / (4.0 + 2.0 * 3.0 / 2.0 * 4.0), 1.0, delta=0.01)
+
+    def test_time_dependent_values(self):
+        # Face values and sources given as functions of time are evaluated at the end of an implicit step
+        sim, x, f = self.slab(time_scheme='Steady', source=lambda X, Y, t: 0.0 * X + 2.0 * t)
+        f.set_bc('x-', 'Dirichlet', lambda t: 4.0 * t); f.set_bc('x+', 'Dirichlet', 0.0)
+        f.do_update(0.5)
+        np.testing.assert_allclose(f.get_value()[:, 0], 2.0 * (1.0 - x) + x * (1.0 - x) / 2.0, atol=2e-3)
+
+    def test_multigrid_preconditioner(self):
+        # The V-cycle gives the same solution as the diagonal preconditioner in far fewer iterations,
+        # with conductivity jumps of a factor 100, on grids that can only be halved along some axes
+        for ndiv, size in (([96, 80], [96.0, 80.0]), ([45, 30], [45.0, 30.0]), ([32, 24, 16], [32.0, 24.0, 16.0])):
+            sim = make_sim(size, ndiv, bc_x='Mirror')
+            lab = sim.do_voronoi_labels(12, seed=5)
+            k = 10.0 ** np.random.default_rng(2).uniform(-1.0, 1.0, lab.max() + 1)[lab]
+            out = {}
+            for pc in ('Multigrid', 'Jacobi'):
+                f = sim.add_scalar_field(pc, value=lambda *X: torch.exp(-((X[0] - 10.0) ** 2 + (X[1] - 10.0) ** 2) / 20.0),
+                                         conductivity=k, source=0.1, preconditioner=pc, tolerance=self.TOL)
+                f.set_bc('x-', 'Dirichlet', 0.0); f.set_bc('x+', 'Robin', 1.0, coefficient=0.5)
+                f.do_update(50.0)
+                out[pc] = (f.get_value(), f.get_solver_info()['iterations'])
+            np.testing.assert_allclose(out['Multigrid'][0], out['Jacobi'][0], atol=1e4 * EXACT_TOL)
+            if ndiv[0] != 45:                                   # a grid that cannot be halved along x coarsens less
+                self.assertLess(out['Multigrid'][1], 30)
+            self.assertLess(out['Multigrid'][1], out['Jacobi'][1] / 4)
+
+    def test_localized_sources(self):
+        # The deposited energy equals the integral of the power for sources at rest and moving, with a power
+        # that changes in time and an active interval, for every time scheme and on mirror and periodic axes
+        for bc_x in ('Periodic', 'Mirror'):
+            for scheme in ('Implicit', 'Crank-Nicolson', 'Explicit'):
+                sim = make_sim([64.0, 48.0], [64, 48], bc_x=bc_x)
+                f = sim.add_scalar_field('T', capacity=2.0, conductivity=1.5, time_scheme=scheme, tolerance=self.TOL)
+                f.add_source(3.0, 3.0, center=[20.0, 24.0])
+                f.add_source(lambda t: 1.0 + t, 4.0, path=[[0.0, 10.0, 10.0], [5.0, 50.0, 30.0]], profile='Uniform',
+                             time=(1.2, 3.7))
+                for _ in range(10):
+                    f.do_update(0.5)
+                exact = 15.0 + (3.7 + 3.7 ** 2 / 2.0) - (1.2 + 1.2 ** 2 / 2.0)
+                self.assertAlmostEqual(2.0 * f.get_value().sum() / exact, 1.0, delta=1e3 * EXACT_TOL)
+        # A source crossing 32 cells in one step leaves a uniform track
+        sim = make_sim([64.0, 48.0], [64, 48])
+        f = sim.add_scalar_field('T', conductivity=0.0)
+        f.add_source(1.0, 2.0, path=[[0.0, 16.0, 24.0], [1.0, 48.0, 24.0]])
+        f.do_update(1.0)
+        u, x = f.get_value(), sim.get_coordinates(0)
+        self.assertAlmostEqual(u[(x > 20.0) & (x < 44.0)].sum() / u.sum(), 0.75, delta=1e-3)
+        self.assertEqual(f.get_sources(), ['source_0'])
+        f.remove_source('source_0')
+        self.assertEqual(f.get_sources(), [])
+
+    def test_gaussian_source_kernel_3d(self):
+        # A continuous Gaussian source with sigma = radius/2 raises the center value to
+        # P / (c (2 pi)^(3/2) D) (1/sigma - (sigma^2 + 2 D t)^(-1/2))
+        sim = make_sim([48.0] * 3, [48] * 3)
+        f = sim.add_scalar_field('T', time_scheme='Crank-Nicolson', tolerance=self.TOL)
+        f.add_source(100.0, 8.0, center=[24.5] * 3)
+        for _ in range(20):
+            f.do_update(0.5)
+        exact = 100.0 / (2.0 * np.pi) ** 1.5 * (1.0 / 4.0 - 1.0 / np.sqrt(16.0 + 20.0))
+        self.assertAlmostEqual(f.get_value()[24, 24, 24] / exact, 1.0, delta=0.01)
+
+    def test_source_of_field(self):
+        # A source f(x, y, t, u) = -u, taken at the start of each step, gives (1 - dt)^n
+        sim = make_sim([16.0, 16.0], [16, 16])
+        f = sim.add_scalar_field('T', value=1.0, source=lambda x, y, t, u: -u, tolerance=self.TOL)
+        for _ in range(100):
+            f.do_update(0.01)
+        self.assertAlmostEqual(float(f.get_value().mean()), 0.99 ** 100, delta=1e2 * EXACT_TOL)
+
+    def test_follows_simulation_time(self):
+        # do_field_update() brings the field to the time of the level sets, and periodic faces stay periodic
+        sim = make_sim([32.0, 32.0], [32, 32])
+        x, y = sim.get_meshgrid()
+        sim.set_phi(sim.do_sdf(np.where((x - 16) ** 2 + (y - 16) ** 2 < 100, 1, 2)))
+        f = sim.add_scalar_field('T', value=1.0, source=0.5)
+        with self.assertRaises(ValueError):
+            f.set_bc('x-', 'Dirichlet', 0.0)
+        for i in range(6):
+            sim.do_step_update()
+            if i % 3 == 2:
+                sim.do_field_update()
+        self.assertAlmostEqual(f.get_time(), sim.get_time(), delta=1e-12)
+        np.testing.assert_allclose(f.get_value(), 1.0 + 0.5 * sim.get_time(), atol=1e3 * EXACT_TOL)
+        self.assertIs(sim.get_scalar_field('T'), f)
+
+
+class test_field_properties(unittest.TestCase):
+
+    @staticmethod
+    def circle():
+        sim = make_sim([64.0, 64.0], [64, 64])
+        x, y = sim.get_meshgrid()
+        sim.set_phi(sim.do_sdf(np.where((x - 32) ** 2 + (y - 32) ** 2 < 20 ** 2, 1, 2)))
+        return sim
+
+    @staticmethod
+    def advance(sim, t_end, field_update=True, record=None):
+        out = []
+        while sim.get_time() < t_end:
+            sim.do_step_update()
+            if field_update:
+                sim.do_field_update()
+            if sim.get_step() % 20 == 0:
+                sim.do_reinitialization()
+                sim.do_interaction_correction()
+                sim.do_reinitialization()
+                sim.do_property_update()
+                out.append((sim.get_time(), record(sim)))
+        return np.array(out)
+
+    def test_mobility_factor_in_time(self):
+        # A field rising as 1 + 0.02 t and the mobility factor u give R^2 = R0^2 - 2 (t + 0.01 t^2)
+        sim = self.circle()
+        sim.add_scalar_field('T', value=1.0, source=0.02)
+        sim.set_field_dependence('T', mobility=lambda u: u)
+        dt0 = sim.get_dtime()
+        t, r2 = self.advance(sim, 60.0, record=lambda s: s.get_smooth_area(s.get_phi()[0]) / np.pi).T
+        p = np.polyfit(t, r2, 2)
+        self.assertAlmostEqual(p[0] / -0.02, 1.0, delta=0.03)
+        self.assertAlmostEqual(p[1] / -2.0, 1.0, delta=0.01)
+        self.assertAlmostEqual(sim.get_dtime() * (1.0 + 0.02 * sim.get_time()) / dt0, 1.0, delta=1e-6)
+
+    def test_energy_from_field(self):
+        # An energy factor and an energy function reading the field both scale the shrinkage rate
+        for kind in ('factor', 'function'):
+            sim = self.circle()
+            sim.add_scalar_field('T', value=3.0)
+            if kind == 'factor':
+                sim.set_field_dependence('T', energy=lambda u: 0.5 * u)
+            else:
+                sim.set_interface_energy(lambda a, b, n, u: 0.5 * u, field='T')
+            t, r2 = self.advance(sim, 100.0, False, lambda s: s.get_smooth_area(s.get_phi()[0]) / np.pi).T
+            self.assertAlmostEqual(np.polyfit(t, r2, 1)[0] / -3.0, 1.0, delta=0.01)
+
+    def test_mobility_in_gradient(self):
+        # A flat boundary driven by stored energy in the steady field u = 1 + x/32 with the mobility
+        # factor u moves as dx/dt = dE (1 + x/32), so x + 32 grows as exp(dE t / 32)
+        sim = make_sim([64.0, 8.0], [64, 8], bc_x='Mirror', correction_method='Source')
+        x, _ = sim.get_meshgrid()
+        sim.set_phi(sim.do_sdf(np.where(x < 16.0, 1, 2)))
+        sim.set_stored_energy({1: 0.0, 2: 0.05})
+        T = sim.add_scalar_field('T', time_scheme='Steady')
+        T.set_bc('x-', 'Dirichlet', 1.0)
+        T.set_bc('x+', 'Dirichlet', 3.0)
+        sim.do_field_update()                               # the steady field is solved at t = 0
+        sim.set_field_dependence('T', mobility=lambda u: u)
+        t, pos = self.advance(sim, 120.0, False, lambda s: s.get_smooth_area(s.get_phi()[0]) / 8.0).T
+        rate = np.polyfit(t, np.log(pos + 32.0), 1)[0]
+        self.assertAlmostEqual(rate / (0.05 / 32.0), 1.0, delta=0.02)
+
+
+class test_field_domains(unittest.TestCase):
+
+    TOL = 1.0e-12 if TEST_DTYPE == torch.float64 else 1.0e-6
+
+    def disc(self, n, R, center=(0.5, 0.5), outer=None, **kwargs):
+        # Exact signed distances of a disc (domain 1), an annulus (2) and the outside (3) if outer is given
+        sim = make_sim([1.0, 1.0], [n, n], **kwargs)
+        x, y = sim.get_meshgrid()
+        r = np.hypot(x - center[0], y - center[1])
+        if outer is None:
+            sim.set_phi(np.stack([R - r, r - R]))
+        else:
+            sim.set_phi(np.stack([R - r, np.minimum(r - R, outer - r), r - outer]))
+            sim.set_domain_mobile(3, False)
+        sim.set_domain_mobile(1, False)
+        return sim, r
+
+    def test_dirichlet_and_robin_surfaces(self):
+        # Steady field in an annulus between a disc held at 1 and an outer region held at 2 or exchanging
+        # with 2 through a transfer coefficient, u = 1 + B ln(r/R1), second order for Dirichlet surfaces
+        R1, R2, c = 0.15, 0.4, (0.513, 0.493)
+        err = {}
+        for outer, n in (('Dirichlet', 64), ('Dirichlet', 128), ('Robin', 128)):
+            sim, r = self.disc(n, R1, c, R2, bc_x='Mirror', bc_y='Mirror')
+            f = sim.add_scalar_field('u', time_scheme='Steady', tolerance=self.TOL)
+            f.set_domain_condition(1, 'Dirichlet', 1.0)
+            if outer == 'Dirichlet':
+                f.set_domain_condition(3, 'Dirichlet', 2.0)
+                B = 1.0 / np.log(R2 / R1)
+            else:
+                f.set_domain_condition(3, 'Robin', 2.0, coefficient=3.0)
+                B = 3.0 / (1.0 / R2 + 3.0 * np.log(R2 / R1))
+            sim.do_field_update()
+            m = (r > R1) & (r < R2)
+            err[(outer, n)] = np.abs(f.get_value()[m] - 1.0 - B * np.log(r[m] / R1)).max()
+            self.assertLess(f.get_solver_info()['iterations'], 30)
+            self.assertTrue(np.all(f.get_value()[r < R1] == 1.0))        # removed Dirichlet domain shows its value
+        self.assertGreater(err[('Dirichlet', 64)] / err[('Dirichlet', 128)], 3.0)
+        self.assertLess(err[('Dirichlet', 128)], 5e-4)
+        self.assertLess(err[('Robin', 128)], 3e-3)
+
+    def test_neumann_surface_flux(self):
+        # A disc surface giving the flux 2 into a periodic box adds the energy 2 (2 pi R) t
+        R = 0.15
+        sim, r = self.disc(128, R, (0.51, 0.47))
+        f = sim.add_scalar_field('u', tolerance=self.TOL)
+        f.set_domain_condition(1, 'Neumann', 2.0)
+        for _ in range(10):
+            f.do_update(0.005)
+        energy = f.get_value()[r > R].sum() / 128 ** 2
+        self.assertAlmostEqual(energy / (2.0 * 2.0 * np.pi * R * 0.05), 1.0, delta=0.015)
+        with self.assertRaises(ValueError):
+            f.set_domain_condition(2, 'Dirichlet', 0.0)                 # domain 2 is mobile
+
+    def test_material_domain(self):
+        # A circular inclusion with four times the conductivity in a uniform gradient carries the gradient
+        # 2/(1 + 4) inside, and a source and capacity of the inclusion keep the energy balance
+        R = 0.08
+        sim, r = self.disc(128, R, bc_x='Mirror')
+        f = sim.add_scalar_field('u', time_scheme='Steady', tolerance=self.TOL)
+        f.set_bc('x-', 'Dirichlet', 0.0)
+        f.set_bc('x+', 'Dirichlet', 1.0)
+        f.set_domain_condition(1, 'Material', conductivity=4.0)
+        sim.do_field_update()
+        g = np.gradient(f.get_value(), sim.get_coordinates(0), axis=0)[r < 0.6 * R].mean()
+        self.assertAlmostEqual(g / 0.4, 1.0, delta=0.04)
+        R = 0.2
+        sim, r = self.disc(128, R)
+        f = sim.add_scalar_field('u', tolerance=self.TOL)
+        f.set_domain_condition(1, 'Material', capacity=3.0, source=5.0)
+        for _ in range(10):
+            f.do_update(0.01)
+        energy = (np.where(r < R, 3.0, 1.0) * f.get_value()).sum() / 128 ** 2
+        self.assertAlmostEqual(energy / (5.0 * np.pi * R ** 2 * 0.1), 1.0, delta=0.02)
+        self.assertEqual(f.get_domain_conditions(), {1: 'Material'})
 
 
 if __name__ == '__main__':
