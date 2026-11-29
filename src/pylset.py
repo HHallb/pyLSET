@@ -12,7 +12,7 @@ from scipy import sparse
 from typing import Union, List, Optional, Dict, Any, Sequence, Callable, Tuple
 from pylset_io import setup_io
 from pylset_base import _compile
-from pylset_field import ScalarField
+from pylset_field import setup_field
 
 __version__ = '0.0.1'
 
@@ -270,7 +270,7 @@ class setup_simulation(setup_io):
         self._step           = 0
         self._domain_map_prev = None
         self._contact_cache   = None # Mask and normal of immobile regions, built on demand
-        self._scalar_fields   = {}   # Scalar fields by name (pylset_field.ScalarField)
+        self._scalar_fields   = {}   # Scalar fields by name (pylset_field.setup_field)
 
 # =====================================================================================
 
@@ -3418,11 +3418,11 @@ class setup_simulation(setup_io):
 
     def add_scalar_field(self, name: str, value: Any = 0.0, capacity: Any = 1.0, conductivity: Any = 1.0,
                          source: Any = 0.0, time_scheme: str = 'Implicit', tolerance: float = 1.0e-8,
-                         max_iterations: int = 2000, preconditioner: str = 'Multigrid') -> ScalarField:
+                         max_iterations: int = 2000, preconditioner: str = 'Multigrid') -> setup_field:
         """
         Add a scalar field, such as temperature or concentration, on the grid.
 
-        The field follows `c du/dt = div(k grad u) + Q` (see `pylset_field.ScalarField`)
+        The field follows `c du/dt = div(k grad u) + Q` (see `pylset_field.setup_field`)
         and starts at the current time. Advance it with `do_field_update()`.
         Boundary conditions are set on the returned field with `set_bc()`. Faces of
         axes that are periodic for the level sets are periodic, the others are
@@ -3453,7 +3453,7 @@ class setup_simulation(setup_io):
 
         Returns
         -------
-        field : ScalarField
+        field : setup_field
             The new field.
 
         Raises
@@ -3463,7 +3463,7 @@ class setup_simulation(setup_io):
         """
         if name in self._scalar_fields:
             raise ValueError(f"A scalar field named {name!r} exists already")
-        field = ScalarField(self, name, value=value, capacity=capacity, conductivity=conductivity, source=source,
+        field = setup_field(self, name, value=value, capacity=capacity, conductivity=conductivity, source=source,
                             time_scheme=time_scheme, tolerance=tolerance, max_iterations=max_iterations,
                             preconditioner=preconditioner)
         self._scalar_fields[name] = field
@@ -3471,7 +3471,7 @@ class setup_simulation(setup_io):
 
 # =====================================================================================
 
-    def get_scalar_field(self, name: str) -> ScalarField:
+    def get_scalar_field(self, name: str) -> setup_field:
         """
         Get a scalar field by name.
 
@@ -3482,7 +3482,7 @@ class setup_simulation(setup_io):
 
         Returns
         -------
-        field : ScalarField
+        field : setup_field
             The field.
         """
         if name not in self._scalar_fields:

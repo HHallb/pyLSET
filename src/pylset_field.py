@@ -10,7 +10,8 @@ from typing import Union, List, Optional, Dict, Any, Callable, Tuple
 FACES = ('x-', 'x+', 'y-', 'y+', 'z-', 'z+')
 SCHEMES = {'implicit': 'Implicit', 'crank-nicolson': 'Crank-Nicolson', 'cranknicolson': 'Crank-Nicolson',
            'explicit': 'Explicit', 'steady': 'Steady'}
-BC_KINDS = {'periodic': 'Periodic', 'dirichlet': 'Dirichlet', 'neumann': 'Neumann', 'robin': 'Robin'}
+BC_KINDS = {'periodic': 'Periodic', 'dirichlet': 'Dirichlet', 'neumann': 'Neumann', 'robin': 'Robin',
+            'radiation': 'Radiation'}
 
 Value = Union[float, np.ndarray, torch.Tensor, Callable]
 
@@ -64,6 +65,24 @@ def _restrict_axis(f: torch.Tensor, a: int, periodic: bool) -> torch.Tensor:
     return 0.375 * (fe + fo) + 0.125 * (up + dn)
 
 
+def _radiation_surface(uc, K, s, g):
+    """
+    Surface value ub of a radiating surface behind the conductance K (per unit area) from
+    the cell value uc, from K (uc - ub) = s (ub^4 - g^4) by Newton iterations, which
+    converge monotonically from max(uc, g) since the residual is convex and increasing
+    for ub >= 0. Returns ub and the linearization of the outward flux s (ub^4 - g^4) at
+    ub, alpha ub - beta with alpha = 4 s ub^3 and beta = s (g^4 + 3 ub^4).
+    """
+    g4 = g ** 4
+    ub = torch.clamp(torch.maximum(uc, torch.as_tensor(g, dtype=uc.dtype, device=uc.device)), min=0.0)
+    for _ in range(60):
+        d = (s * (ub ** 4 - g4) - K * (uc - ub)) / (4.0 * s * ub ** 3 + K)
+        ub = torch.clamp(ub - d, min=0.0)
+        if float(torch.max(torch.abs(d))) <= 1.0e-14 * max(float(torch.max(ub)), 1.0e-300):
+            break
+    return ub, 4.0 * s * ub ** 3, s * (g4 + 3.0 * ub ** 4)
+
+
 class _MultigridLevel:
     """
     One grid level of the operator A = d0 - scale L, with L = div(k grad) and its
@@ -82,7 +101,8 @@ class _MultigridLevel:
         self.d0 = d0 if pinned is None else d0 + pinned
         self.g = g
         self.kcell = kcell
-        self.faces = faces                          # (a, side, kind, alpha) of 'Dirichlet' and 'Robin' faces
+        self.faces = faces                          # (a, side, kind, alpha) of 'Dirichlet' and 'Robin' faces,
+                                                    # 'Radiation' faces as 'Robin' with their linearized coefficient
         self.scale = scale
         self.coarsened = None                       # axes coarsened from this level to the next
         self.gh = []
@@ -91,7 +111,7 @@ class _MultigridLevel:
             if kind == 'Dirichlet':
                 G = 2.0 * kb / h[a]
             else:
-                G = 1.0 / (1.0 / alpha + 0.5 * h[a] / kb)
+                G = alpha / (1.0 + 0.5 * alpha * h[a] / kb)
             self.gh.append((a, side, scale * G / h[a]))
         self.dtype, self.device = dtype, device
         diag = torch.zeros(self.shape, dtype=dtype, device=device).add_(self.d0)
@@ -201,7 +221,7 @@ def _vcycle(levels, i: int, b: torch.Tensor, nu: int, omega: float) -> torch.Ten
     return x
 
 
-class ScalarField:
+class setup_field:
     """
     Scalar field, such as temperature or concentration, on the grid of a level set simulation.
 
@@ -220,6 +240,8 @@ class ScalarField:
     the time of the level sets by `setup_simulation.do_field_update()`, or by a
     chosen time step with `do_update()`.
     """
+
+    MAX_NEWTON = 50             # largest number of linear solves per update for 'Radiation' conditions
 
     def __init__(self, sim: Any, name: str, value: Value = 0.0, capacity: Value = 1.0,
                  conductivity: Value = 1.0, source: Value = 0.0, time_scheme: str = 'Implicit',
@@ -273,6 +295,8 @@ class ScalarField:
         self._cfl = float(cfl)
         self._iterations = 0
         self._residual = 0.0
+        self._newton_iterations = 0
+        self._radiation_alpha = {}              # linearized coefficients of 'Radiation' faces, for the multigrid levels
         self._solved = False                    # a 'Steady' field is solved at the first update even at dt = 0
         self._sources = {}                      # localized sources by name, see add_source()
         self._domain_conditions = {}            # conditions on immobile domains, see set_domain_condition()
@@ -315,6 +339,13 @@ class ScalarField:
             Time of the field.
         """
         return self._time
+
+# =====================================================================================
+
+    def _restore_time(self, time: float) -> None:
+        """Set the time of the field when it is restored from a file, where it counts as solved."""
+        self._time = float(time)
+        self._solved = True
 
 # =====================================================================================
 
@@ -688,16 +719,21 @@ class ScalarField:
             'x-', 'x+', 'y-', 'y+' and, in 3D, 'z-' or 'z+'.
         kind : str
             'Dirichlet' (the field `value` on the face), 'Neumann' (the flux
-            `value` into the domain, zero for an insulated face) or 'Robin' (the
+            `value` into the domain, zero for an insulated face), 'Robin' (the
             flux `coefficient (value - u)` into the domain, with the face value u,
             for example convection to a fluid at the temperature `value` with the
-            heat transfer coefficient `coefficient`). Faces of periodic axes are
-            'Periodic' and cannot be changed. The case is ignored.
+            heat transfer coefficient `coefficient`) or 'Radiation' (the flux
+            `coefficient (value^4 - u^4)` into the domain, radiation exchange with
+            surroundings at the absolute temperature `value`, where `coefficient`
+            is the emissivity times the Stefan-Boltzmann constant in the units of
+            the field, which must then be an absolute temperature). Faces of
+            periodic axes are 'Periodic' and cannot be changed. The case is ignored.
         value : float, ndarray or callable, optional
             A number, an array of the shape of the face (the grid shape without
             the normal axis) or a function of the time `f(t)` that returns either.
         coefficient : float, ndarray or callable, optional
-            Transfer coefficient of the 'Robin' condition, given like `value`.
+            Transfer coefficient of the 'Robin' condition or emissivity times the
+            Stefan-Boltzmann constant of the 'Radiation' condition, given like `value`.
 
         Raises
         ------
@@ -709,12 +745,12 @@ class ScalarField:
             raise ValueError(f"face must be one of {FACES[:2 * self._ndim]}, got {face!r}")
         k = BC_KINDS.get(str(kind).lower())
         if k is None or k == 'Periodic':
-            raise ValueError("kind must be 'Dirichlet', 'Neumann' or 'Robin'")
+            raise ValueError("kind must be 'Dirichlet', 'Neumann', 'Robin' or 'Radiation'")
         a = FACES.index(face) // 2
         if self._periodic[a]:
             raise ValueError(f"face {face} belongs to a periodic axis, set a 'Mirror' boundary for the level sets")
-        if k == 'Robin' and coefficient is None:
-            raise ValueError("the 'Robin' condition needs a coefficient")
+        if k in ('Robin', 'Radiation') and coefficient is None:
+            raise ValueError(f"the {k!r} condition needs a coefficient")
         self._bc[face] = (k, value, coefficient)
 
 # =====================================================================================
@@ -734,13 +770,15 @@ class ScalarField:
             `capacity`, `conductivity` and `source`), 'Dirichlet' (the domain is
             removed and the field takes `value` on its surface), 'Neumann' (the
             domain is removed and its surface gives the flux `value` into the
-            rest of the domain, zero for an insulated surface) or 'Robin' (the
-            surface gives the flux `coefficient (value - u)`). None removes the
+            rest of the domain, zero for an insulated surface), 'Robin' (the
+            surface gives the flux `coefficient (value - u)`) or 'Radiation' (the
+            surface gives the flux `coefficient (value^4 - u^4)`, see `set_bc()`). None removes the
             condition, so that the domain is ordinary material again. The case is ignored.
         value : float or callable, optional
             Surface value or flux, a number or a function of the time `f(t)`.
         coefficient : float or callable, optional
-            Transfer coefficient of 'Robin', given like `value`.
+            Transfer coefficient of 'Robin' or emissivity times the Stefan-Boltzmann
+            constant of 'Radiation', given like `value`.
         capacity, conductivity : float or callable, optional
             Properties of a 'Material' domain, numbers or functions of the field
             `f(u)`. Properties that are not given keep the values of the surroundings.
@@ -763,11 +801,12 @@ class ScalarField:
         if kind is None:
             self._domain_conditions.pop(int(domain_id), None)
         else:
-            k = {'material': 'Material', 'dirichlet': 'Dirichlet', 'neumann': 'Neumann', 'robin': 'Robin'}.get(str(kind).lower())
+            k = {'material': 'Material', 'dirichlet': 'Dirichlet', 'neumann': 'Neumann', 'robin': 'Robin',
+                 'radiation': 'Radiation'}.get(str(kind).lower())
             if k is None:
-                raise ValueError("kind must be 'Material', 'Dirichlet', 'Neumann' or 'Robin'")
-            if k == 'Robin' and coefficient is None:
-                raise ValueError("the 'Robin' condition needs a coefficient")
+                raise ValueError("kind must be 'Material', 'Dirichlet', 'Neumann', 'Robin' or 'Radiation'")
+            if k in ('Robin', 'Radiation') and coefficient is None:
+                raise ValueError(f"the {k!r} condition needs a coefficient")
             self._domain_conditions[int(domain_id)] = dict(kind=k, value=value, coefficient=coefficient,
                                                            capacity=capacity, conductivity=conductivity, source=source)
         self._geometry = None
@@ -781,7 +820,7 @@ class ScalarField:
         Returns
         -------
         conditions : dict
-            Domain ID to 'Material', 'Dirichlet', 'Neumann' or 'Robin'.
+            Domain ID to 'Material', 'Dirichlet', 'Neumann', 'Robin' or 'Radiation'.
         """
         return {d: c['kind'] for d, c in self._domain_conditions.items()}
 
@@ -858,12 +897,13 @@ class ScalarField:
 
 # =====================================================================================
 
-    def _get_immersed_terms(self, k: Union[float, torch.Tensor], t: float, geo):
+    def _get_immersed_terms(self, k: Union[float, torch.Tensor], t: float, geo, u: torch.Tensor):
         """
         Diagonal conductance (per unit volume) and constant part of the conditions on the
         surfaces of removed domains, Gibou et al. (2002) for 'Dirichlet' and the same cut
         distance in series with the transfer coefficient for 'Robin', each face weighted by
-        the normal component for 'Robin' and 'Neumann' so that the total area is right.
+        the normal component for 'Robin', 'Radiation' and 'Neumann' so that the total area
+        is right. 'Radiation' is linearized at the surface value that follows from u.
         """
         diag = torch.zeros_like(self._u_d)
         const = torch.zeros_like(self._u_d)
@@ -883,6 +923,13 @@ class ScalarField:
                     C = 1.0 / (h * (1.0 / (float(alpha) * na.clamp_min(1.0e-6)) + th * h / kk))
                     diag.add_(torch.where(m, C, 0.0))
                     const.add_(torch.where(m, C * float(val), 0.0))
+                elif kind == 'Radiation':
+                    sn = (cond['coefficient'](t) if callable(cond['coefficient']) else float(cond['coefficient'])) * na
+                    K = kk / (th * h)                                    # cell center to surface, per unit area
+                    _, A, B = _radiation_surface(u, K, sn, float(val))
+                    den = h * (1.0 + A / K)
+                    diag.add_(torch.where(m, A / den, 0.0))
+                    const.add_(torch.where(m, B / den, 0.0))
                 else:
                     const.add_(torch.where(m, float(val) * na / h, 0.0))
         return diag, const
@@ -909,9 +956,12 @@ class ScalarField:
         Returns
         -------
         info : dict
-            'iterations' and 'residual'.
+            'iterations' (conjugate gradient iterations, summed over the Newton
+            iterations), 'residual' (of the last solve) and 'newton_iterations'
+            (linear solves for the 'Radiation' conditions, 1 without them).
         """
-        return {'iterations': self._iterations, 'residual': self._residual}
+        return {'iterations': self._iterations, 'residual': self._residual,
+                'newton_iterations': self._newton_iterations}
 
 # =====================================================================================
 
@@ -1003,11 +1053,15 @@ class ScalarField:
 
 # =====================================================================================
 
-    def _get_boundary_terms(self, k: Union[float, torch.Tensor], t: float):
+    def _get_boundary_terms(self, k: Union[float, torch.Tensor], t: float, u: Optional[torch.Tensor] = None):
         """
         Linear boundary terms per face: conductance G (flux G (g - u_b) into the
-        cell, divided by h) and the constant part, (G g + q)/h.
+        cell, divided by h) and the constant part, (G g + q)/h. 'Radiation' faces
+        and surfaces are linearized at the surface values that follow from u (the
+        current field if None), which makes the flux exact for u.
         """
+        u = self._u_d if u is None else u
+        self._radiation_alpha = {}
         terms = []
         for face, (kind, value, coef) in self._bc.items():
             if kind == 'Periodic' or (kind == 'Neumann' and isinstance(value, (int, float)) and value == 0.0):
@@ -1022,14 +1076,21 @@ class ScalarField:
             elif kind == 'Neumann':
                 G = 0.0
                 const = self._face_value(value, a, t)
-            else:                                                       # Robin, in series with the half cell
+            elif kind == 'Robin':                                       # in series with the half cell
                 hc = self._face_value(coef, a, t)
-                G = 1.0 / (1.0 / hc + 0.5 * h / kb)
+                G = hc / (1.0 + 0.5 * h * hc / kb)
                 const = G * self._face_value(value, a, t)
+            else:                                                       # Radiation, linearized, in series with the half cell
+                K = 2.0 * kb / h
+                _, alpha, beta = _radiation_surface(self._face_slice(u, a, side), K, self._face_value(coef, a, t),
+                                                    self._face_value(value, a, t))
+                G = alpha / (1.0 + alpha / K)
+                const = beta / (1.0 + alpha / K)
+                self._radiation_alpha[face] = alpha
             terms.append((a, side, G / h, const / h))
         geo = self._get_geometry()
         if geo is not None and geo['cuts']:
-            diag, const = self._get_immersed_terms(k, t, geo)
+            diag, const = self._get_immersed_terms(k, t, geo, u)
             terms.append((None, None, diag, const))                     # surfaces of removed domains
         return terms
 
@@ -1081,6 +1142,52 @@ class ScalarField:
 
 # =====================================================================================
 
+    def _get_boundary_constant(self, terms) -> torch.Tensor:
+        """Constant part of the boundary terms alone, per unit volume."""
+        b = torch.zeros_like(self._u_d)
+        for a, side, _, const in terms:
+            if a is None:
+                b.add_(const)
+            else:
+                self._face_slice(b, a, side).add_(const)
+        return b
+
+# =====================================================================================
+
+    def _has_radiation(self) -> bool:
+        """True if a face or a removed domain has a 'Radiation' condition."""
+        return any(kind == 'Radiation' for kind, _, _ in self._bc.values()) or \
+            any(c['kind'] == 'Radiation' for c in self._domain_conditions.values())
+
+# =====================================================================================
+
+    def _solve_system(self, system, x: torch.Tensor, weight: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Solve the system returned by `system(u)`, the right hand side and the multigrid
+        levels linearized at u, from the guess x. With 'Radiation' conditions, Newton
+        iterations repeat the linearization at each new solution until the largest change
+        is below 10 times the tolerance relative to the largest value. `weight` is passed
+        to `_solve()`.
+        """
+        radiation = self._has_radiation()
+        iterations = 0
+        for n in range(self.MAX_NEWTON if radiation else 1):
+            rhs, levels = system(x)
+            x_new = self._solve(levels[0].apply, rhs, self._get_preconditioner(levels), x.clone(), weight)
+            iterations += self._iterations
+            change = float(torch.max(torch.abs(x_new - x))) if radiation else 0.0
+            x = x_new
+            if change <= 10.0 * self._tolerance * max(float(torch.max(torch.abs(x))), 1.0e-300):
+                break
+        else:
+            print(f"Warning: field {self._name}: Newton iterations for the radiation conditions stopped after "
+                  f"{self.MAX_NEWTON} solves with the change {change:.2e}")
+        self._iterations = iterations
+        self._newton_iterations = n + 1
+        return x
+
+# =====================================================================================
+
     def _get_diagonal(self, kf, terms) -> torch.Tensor:
         """Diagonal of -L."""
         d = torch.zeros_like(self._u_d)
@@ -1099,11 +1206,17 @@ class ScalarField:
 
 # =====================================================================================
 
-    def _solve(self, apply_A, rhs: torch.Tensor, precondition, x: torch.Tensor) -> torch.Tensor:
-        """Preconditioned conjugate gradients for the symmetric positive definite A, from the guess x."""
+    def _solve(self, apply_A, rhs: torch.Tensor, precondition, x: torch.Tensor,
+               weight: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Preconditioned conjugate gradients for the symmetric positive definite A, from the
+        guess x, with the residual relative to the norm of rhs, taken only where `weight`
+        is nonzero if given.
+        """
         dot = lambda p, q: float(torch.sum(p * q, dtype=torch.float64))
         r = rhs - apply_A(x)
-        bnorm = np.sqrt(dot(rhs, rhs))
+        bw = rhs if weight is None else rhs * weight
+        bnorm = np.sqrt(dot(bw, bw))
         if bnorm == 0.0:
             bnorm = 1.0
         rnorm = np.sqrt(dot(r, r))
@@ -1141,9 +1254,11 @@ class ScalarField:
                 d0 = d0 + scale * Gh                                     # surfaces of removed domains
         faces = []
         for face, (kind, value, coef) in self._bc.items():
+            i = FACES.index(face)
             if kind in ('Dirichlet', 'Robin'):
-                i = FACES.index(face)
                 faces.append((i // 2, i % 2, kind, self._face_value(coef, i // 2, t) if kind == 'Robin' else None))
+            elif kind == 'Radiation':
+                faces.append((i // 2, i % 2, 'Robin', self._radiation_alpha[face]))
         g = kf if scale == 1.0 else [scale * ga for ga in kf]
         levels = [_MultigridLevel(self._ndiv, self._h, self._periodic, d0, g, k, faces, scale,
                                   self._u_d.dtype, self._u_d.device, pinned)]
@@ -1196,9 +1311,13 @@ class ScalarField:
         with the source and boundary values taken at `t + theta dt`. Capacity and
         conductivity functions are evaluated at u0, and the localized sources of
         `add_source()` are averaged over the step. 'Explicit' takes forward
-        Euler substeps within `get_stable_dtime()`. 'Steady' solves `L u + b = 0`
-        and needs a 'Dirichlet' or 'Robin' face or a positive capacity term to
-        be well posed, so it requires at least one 'Dirichlet' or 'Robin' face.
+        Euler substeps within `get_stable_dtime()`. 'Steady' solves `L u + b = 0`,
+        which is well posed only with a condition that fixes the level of the
+        field, so it requires at least one 'Dirichlet', 'Robin' or 'Radiation'
+        face or domain. 'Radiation' conditions are linearized at the surface
+        values, and the linear solve is repeated in Newton iterations until the
+        field no longer changes. 'Explicit' takes the exact radiation flux of
+        each substep, with the stability limit of the start of the step.
 
         Parameters
         ----------
@@ -1225,31 +1344,45 @@ class ScalarField:
                 self._u_d.add_(r.div_(c).mul_(ds))
             self._iterations = nsub
             self._residual = 0.0
+            self._newton_iterations = 0
         elif self._time_scheme == 'Steady':
-            terms = self._get_boundary_terms(k, t0 + dtime)
-            if not any(kind in ('Dirichlet', 'Robin') for kind, _, _ in self._bc.values()) and \
-                    not any(c['kind'] in ('Dirichlet', 'Robin') for c in self._domain_conditions.values()):
-                raise ValueError("the 'Steady' scheme needs at least one 'Dirichlet' or 'Robin' face or domain")
-            pinned = None
-            rhs = self._get_constant_part(terms, t0 + dtime)
+            fixed = ('Dirichlet', 'Robin', 'Radiation')
+            if not any(kind in fixed for kind, _, _ in self._bc.values()) and \
+                    not any(c['kind'] in fixed for c in self._domain_conditions.values()):
+                raise ValueError("the 'Steady' scheme needs at least one 'Dirichlet', 'Robin' or 'Radiation' "
+                                 "face or domain")
+            t1 = t0 + dtime
+            base = self._get_constant_part([], t1)
             geo = self._get_geometry()
+            pinned = None
             if geo is not None and geo['removed'] is not None:
                 # removed cells keep their values through an identity row of the size of the other rows
                 kmax = float(torch.max(k)) if isinstance(k, torch.Tensor) else float(k)
                 pinned = (1.0 - geo['remaining']) * (2.0 * self._ndim * kmax / min(self._h) ** 2)
-                rhs.add_(pinned * self._u_d)
-            levels = self._get_levels(0.0, kf, k, 1.0, t0 + dtime, terms, pinned)
-            self._u_d = self._solve(levels[0].apply, rhs, self._get_preconditioner(levels), self._u_d.clone())
+                base.add_(pinned * self._u_d)
+
+            def system(u):
+                terms = self._get_boundary_terms(k, t1, u)
+                return base + self._get_boundary_constant(terms), self._get_levels(0.0, kf, k, 1.0, t1, terms, pinned)
+            # the identity rows of removed cells are left out of the norm of the right hand side
+            self._u_d = self._solve_system(system, self._u_d.clone(), None if pinned is None else geo['remaining'])
         else:
+            # c (u1 - u0)/dt = theta (L1 u1 + b1) + (1 - theta)(L0 u0 + b0) + Q, where L and b differ
+            # between the levels only through the linearization of 'Radiation' conditions
             theta = 1.0 if self._time_scheme == 'Implicit' else 0.5
             tt = t0 + theta * dtime
-            terms = self._get_boundary_terms(k, tt)
             cdt = c / dtime
-            rhs = self._get_constant_part(terms, tt, (t0, t0 + dtime)).add_(self._u_d * cdt)
+            base = self._get_constant_part([], tt, (t0, t0 + dtime)).add_(self._u_d * cdt)
             if theta < 1.0:
-                rhs.add_(self._apply_operator(self._u_d, kf, terms), alpha=1.0 - theta)
-            levels = self._get_levels(cdt, kf, k, theta, tt, terms)
-            self._u_d = self._solve(levels[0].apply, rhs, self._get_preconditioner(levels), self._u_d.clone())
+                terms0 = self._get_boundary_terms(k, tt, self._u_d)
+                base.add_(self._apply_operator(self._u_d, kf, terms0).add_(self._get_boundary_constant(terms0)),
+                          alpha=1.0 - theta)
+
+            def system(u):
+                terms = self._get_boundary_terms(k, tt, u)
+                return (base + theta * self._get_boundary_constant(terms),
+                        self._get_levels(cdt, kf, k, theta, tt, terms))
+            self._u_d = self._solve_system(system, self._u_d.clone())
         geo = self._get_geometry()
         if geo is not None:
             for d, inside in geo.get('inside', {}).items():

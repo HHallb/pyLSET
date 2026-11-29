@@ -23,7 +23,7 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - Advection of the interfaces by a prescribed velocity field, given as arrays or as a function of position and time, with first order upwind, second order ENO or fifth order WENO differences (with the weights of Jiang and Peng or, by default, of Borges et al.).
 - A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a Neumann contact condition (zero normal derivative, so that interfaces meet immobile surfaces at 90 degrees) or a Dirichlet contact condition (interfaces pinned where they meet immobile surfaces).
 - CPU or GPU execution and selectable floating point precision.
-- Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for post-processing in software handling VTK-formatted files, and a pyLSET HDF5 format.
+- Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for post-processing in software handling VTK-formatted files, and a pyLSET HDF5 format for checkpoints, post-processing and restarts.
 
 ## Installation
 

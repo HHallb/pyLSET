@@ -11,7 +11,7 @@ from scipy import ndimage as ndi
 from typing import Union, List, Dict, Any, Optional, Sequence
 from pylset_pre import setup_pre
 
-PYLSET_HDF5_SCHEMA = '1.0.0'
+PYLSET_HDF5_SCHEMA = '1.1.0'
 
 class setup_io(setup_pre):
 
@@ -561,10 +561,17 @@ class setup_io(setup_pre):
         Save the pyLSET state to an HDF5 file.
 
         The file has the groups `/meta` (version and time stamp), `/simulation`
-        (configuration, time and step), `/grid` (domain size, grid size, spacing
-        and boundary conditions), `/domains` (domain IDs, field assignment and
-        mobile flags), `/state` (level set fields), `/fields` (additional arrays)
-        and `/user` (user data).
+        (configuration, time, step and the multiplier of the 'Lagrange'
+        correction), `/grid` (domain size, grid size, spacing and boundary
+        conditions), `/domains` (domain IDs, field assignment, mobile flags, the
+        initial domain map, the domain map found last by `get_domain_map()`, which
+        is the reference for telling apart domains that share a field, and the
+        stored energies, orientations and source weights of the domains if set), `/state` (level set fields),
+        `/scalar_fields` (value, time and time scheme of each scalar field),
+        `/fields` (additional arrays) and `/user` (user data). The file holds
+        everything needed to continue the run with `load_hdf5(restore=True)`,
+        except settings given as functions, such as property functions,
+        velocity fields and the properties and conditions of scalar fields.
 
         Parameters
         ----------
@@ -610,6 +617,7 @@ class setup_io(setup_pre):
             g.attrs['config_json'] = self._config_to_json(config)
             g.attrs['time'] = float(getattr(self, '_time', 0.0))
             g.attrs['step'] = int(getattr(self, '_step', 0))
+            g.attrs['lambda'] = float(getattr(self, '_lambda', 0.0))
 
             g = fh.create_group('grid')
             g.create_dataset('domain_size', data=np.asarray(self._domain_size, dtype=float))
@@ -622,10 +630,28 @@ class setup_io(setup_pre):
                 g.create_dataset('domain_ids', data=np.asarray(self._domain_ids))
                 g.create_dataset('domain_field', data=np.asarray(self._domain_field))
                 g.create_dataset('domain_mobile', data=np.asarray(self._domain_mobile))
+                for name, attr in (('domain_map0', '_domain_map0'), ('domain_map_last', '_domain_map_prev')):
+                    if getattr(self, attr, None) is not None:
+                        g.create_dataset(name, data=np.asarray(getattr(self, attr), dtype=np.int64), **opts)
+                stored = getattr(self, '_stored_energy', None)
+                if stored is not None:
+                    g.create_dataset('stored_energy_ids', data=np.asarray(list(stored.keys()), dtype=np.int64))
+                    g.create_dataset('stored_energy', data=np.asarray(list(stored.values()), dtype=float))
+                if getattr(self, '_domain_orientations', None) is not None:
+                    g.create_dataset('orientations', data=np.asarray(self._domain_orientations, dtype=float))
+                if getattr(self, '_source_weights', None) is not None:
+                    g.create_dataset('source_weights', data=np.asarray(self._source_weights, dtype=float))
 
             g = fh.create_group('state')
             if phi is not None:
                 g.create_dataset('phi', data=np.asarray(phi), **opts)
+
+            g = fh.create_group('scalar_fields')
+            for name, sf in getattr(self, '_scalar_fields', {}).items():
+                gs = g.create_group(name)
+                gs.create_dataset('value', data=sf.get_value(), **opts)
+                gs.attrs['time'] = float(sf.get_time())
+                gs.attrs['time_scheme'] = sf.get_time_scheme()
 
             g = fh.create_group('fields')
             for name, data in (fields or {}).items():
@@ -643,25 +669,40 @@ class setup_io(setup_pre):
 
 # =====================================================================================
 
-    def load_hdf5(self, filename: str) -> Dict[str, Any]:
+    def load_hdf5(self, filename: str, restore: bool = False) -> Dict[str, Any]:
         """
         Load a pyLSET HDF5 file written by `save_hdf5()`.
+
+        With `restore=True`, the state in the file is also restored into this
+        simulation, so that a run can be continued from the file. The simulation
+        must have the grid of the file. The domains, level set fields, time,
+        step, the multiplier of the 'Lagrange' correction and, if saved, the
+        stored energies, orientations and source weights of the domains are
+        restored, and the properties are recomputed at the next step. Scalar
+        fields get their values and times. A scalar field that does not exist in
+        the simulation is created with default properties and insulated faces,
+        so its properties and conditions should be set again. Settings given as
+        functions are not saved and must be set by the calling script, before or
+        after the restore.
 
         Parameters
         ----------
         filename : str
             Input file name, with or without the .h5 extension.
+        restore : bool, optional
+            Restore the state into this simulation (default False).
 
         Returns
         -------
         data : dict
             Nested dictionary with the keys 'meta', 'simulation', 'grid',
-            'domains', 'state', 'fields' and 'user'.
+            'domains', 'state', 'scalar_fields', 'fields' and 'user'.
 
         Raises
         ------
         ValueError
-            If the file is not a pyLSET HDF5 file.
+            If the file is not a pyLSET HDF5 file, or with `restore=True` if its
+            grid differs from that of the simulation or it holds no level set fields.
         """
         import h5py
 
@@ -676,17 +717,66 @@ class setup_io(setup_pre):
             sim = fh['simulation']
             data['simulation'] = {'config': json.loads(sim.attrs['config_json']),
                                   'time': float(sim.attrs['time']),
-                                  'step': int(sim.attrs['step'])}
+                                  'step': int(sim.attrs['step']),
+                                  'lambda': float(sim.attrs.get('lambda', 0.0))}
             grid = fh['grid']
             data['grid'] = {'domain_size': grid['domain_size'][()], 'ndiv': grid['ndiv'][()],
                             'ddiv': grid['ddiv'][()], 'bc': json.loads(grid.attrs['bc'])}
             data['domains'] = {k: fh['domains'][k][()] for k in fh['domains'].keys()}
             data['state']   = {k: fh['state'][k][()] for k in fh['state'].keys()}
+            data['scalar_fields'] = {}
+            if 'scalar_fields' in fh:                                     # from schema 1.1.0
+                for name, gs in fh['scalar_fields'].items():
+                    data['scalar_fields'][name] = {'value': gs['value'][()], 'time': float(gs.attrs['time']),
+                                                   'time_scheme': str(gs.attrs['time_scheme'])}
             data['fields']  = {k: fh['fields'][k][()] for k in fh['fields'].keys()}
             user = {k: fh['user'][k][()] for k in fh['user'].keys()}
             user.update(dict(fh['user'].attrs))
             data['user'] = user
+        if restore:
+            self._restore_state(data, filename)
         return data
+
+# =====================================================================================
+
+    def _restore_state(self, data: Dict[str, Any], filename: str) -> None:
+        """Restore the state read by `load_hdf5()` into this simulation."""
+        grid = data['grid']
+        if list(grid['ndiv']) != list(self._ndiv) or not np.allclose(grid['domain_size'], self._domain_size) \
+                or [str(b).upper() for b in grid['bc']] != [str(b).upper() for b in self._bc]:
+            raise ValueError(f"The grid of {filename} ({list(grid['ndiv'])} points, size {list(grid['domain_size'])}, "
+                             f"boundaries {grid['bc']}) differs from that of the simulation")
+        if 'phi' not in data['state']:
+            raise ValueError(f"{filename} holds no level set fields")
+        dom = data['domains']
+        shared = np.bincount(np.asarray(dom['domain_field']).astype(np.int64)).max() > 1
+        if shared and 'domain_map_last' not in dom and 'domain_map0' not in dom:
+            raise ValueError(f"{filename} holds no domain map, which is needed to restore domains that share "
+                             "fields (files written by pyLSET 0.0.1)")
+        self._domain_ids = np.asarray(dom['domain_ids']).astype(np.int64)
+        self._domain_field = np.asarray(dom['domain_field']).astype(np.int64)
+        self._domain_mobile = np.asarray(dom['domain_mobile']).astype(bool)
+        self._domain_map0 = np.asarray(dom['domain_map0']) if 'domain_map0' in dom else None
+        self.set_phi(data['state']['phi'])
+        self._domain_map_prev = np.asarray(dom['domain_map_last']) if 'domain_map_last' in dom else None
+        self._time = data['simulation']['time']
+        self._step = data['simulation']['step']
+        self._lambda = data['simulation']['lambda']
+        if 'stored_energy' in dom:
+            self.set_stored_energy(dict(zip(dom['stored_energy_ids'].tolist(), dom['stored_energy'].tolist())))
+        if 'orientations' in dom:
+            self.set_domain_orientations(dom['orientations'])
+        if 'source_weights' in dom:
+            self.set_domain_source_weights(dict(zip(self._domain_ids.tolist(), dom['source_weights'].tolist())))
+        self._properties_valid = False
+        for name, sf in data['scalar_fields'].items():
+            if name in self._scalar_fields:
+                field = self._scalar_fields[name]
+                field.set_value(sf['value'])
+            else:
+                print(f"Field {name!r} is not defined, created from {filename} with default properties and insulated faces")
+                field = self.add_scalar_field(name, value=sf['value'], time_scheme=sf['time_scheme'])
+            field._restore_time(sf['time'])
 
 # =====================================================================================
 

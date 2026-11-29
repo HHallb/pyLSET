@@ -20,6 +20,7 @@ import tempfile
 import unittest
 import numpy as np
 import torch
+from scipy.optimize import brentq
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
 import pylset
@@ -1215,6 +1216,61 @@ class test_io(unittest.TestCase):
             sim.write_vtk_collection(os.path.join(tmp, 'series'), ['state.vti'], [0.0])
             self.assertTrue(os.path.exists(os.path.join(tmp, 'series.pvd')))
 
+    def test_hdf5_restart(self):
+        # A run restored from a checkpoint written after the update cycle continues exactly, with coloring,
+        # an energy function, orientations, stored energies and a scalar field with a source
+        ori = np.random.default_rng(1).uniform(0.0, np.pi / 2, 16)
+
+        def build():
+            sim = make_sim([48.0, 48.0], [48, 48], use_coloring=True, bc_x='Mirror')
+            sim.set_interface_energy(lambda a, b, n: 0.7 + 0.3 * np.abs(np.sin(2.0 * (ori[a - 1] - ori[b - 1]))))
+            T = sim.add_scalar_field('T', value=1.0, conductivity=5.0)
+            T.set_bc('x-', 'Robin', 1.0, coefficient=0.2)
+            T.add_source(power=2.0, radius=6.0, center=[24.0, 24.0])
+            return sim, T
+
+        def start(sim):
+            sim.set_phi(sim.do_sdf(sim.do_voronoi_labels(16, seed=4)))
+            sim.set_domain_orientations(ori)
+            sim.set_stored_energy({int(d): 0.05 * (d % 3) for d in sim.get_domain_ids()})
+
+        def run(sim, n):
+            for _ in range(n):
+                sim.do_step_update()
+                if sim.get_step() % 10 == 0:
+                    sim.do_reinitialization()
+                    sim.do_recoloring()
+                    sim.do_property_update()
+                    sim.do_field_update()
+
+        simA, TA = build(); start(simA); run(simA, 40)
+        simB, _ = build(); start(simB); run(simB, 20)
+        with tempfile.TemporaryDirectory() as tmp:
+            fn = os.path.join(tmp, 'checkpoint')
+            simB.save_hdf5(fn)
+            simC, TC = build()
+            data = simC.load_hdf5(fn, restore=True)
+            self.assertEqual(data['meta']['schema_version'], '1.1.0')
+            self.assertEqual(simC.get_step(), 20)
+            run(simC, 20)
+            self.assertEqual(simC.get_time(), simA.get_time())
+            self.assertTrue(np.array_equal(simC.get_phi(), simA.get_phi()))
+            self.assertTrue(np.array_equal(simC.get_domain_map(), simA.get_domain_map()))
+            self.assertTrue(np.array_equal(TC.get_value(), TA.get_value()))
+            # a scalar field missing in the simulation is created, and a different grid is refused
+            sim = make_sim([48.0, 48.0], [48, 48], use_coloring=True, bc_x='Mirror')
+            with contextlib.redirect_stdout(io.StringIO()):
+                sim.load_hdf5(fn, restore=True)
+            self.assertTrue(np.array_equal(sim.get_scalar_field('T').get_value(), simB.get_scalar_field('T').get_value()))
+            self.assertEqual(sim.get_scalar_field('T').get_time(), simB.get_time())
+            with self.assertRaises(ValueError):
+                make_sim([48.0, 48.0], [48, 48], use_coloring=True).load_hdf5(fn, restore=True)
+            import h5py
+            with h5py.File(fn + '.h5', 'a') as fh:                       # as written by 0.0.1, without domain maps
+                del fh['domains/domain_map_last'], fh['domains/domain_map0']
+            with self.assertRaises(ValueError):
+                make_sim([48.0, 48.0], [48, 48], use_coloring=True, bc_x='Mirror').load_hdf5(fn, restore=True)
+
     def test_vtk_interfaces_3d(self):
         import vtk
         sim = make_sim([24.0, 24.0, 24.0], [24, 24, 24], use_coloring=True)
@@ -1314,6 +1370,30 @@ class test_scalar_field(unittest.TestCase):
         q = 1.0 / (0.5 + 0.5 / 4.0)                         # flux through both layers in series
         np.testing.assert_allclose(f.get_value()[:, 0], np.where(x < 0.5, q * x, 0.5 * q + q * (x - 0.5) / 4.0),
                                    atol=1e3 * EXACT_TOL)
+
+    def test_radiation_faces(self):
+        # Steady slab between u = 2 and radiation to 1: the linear profile is exact, with the face value Tb
+        # from (2 - Tb) = 0.5 (Tb^4 - 1). Lumped radiative cooling du/dt = -2 u^4 gives (1 + 6 t)^(-1/3)
+        sim, x, f = self.slab(time_scheme='Steady')
+        f.set_bc('x-', 'Dirichlet', 2.0); f.set_bc('x+', 'Radiation', 1.0, coefficient=0.5)
+        f.do_update(1.0)
+        Tb = brentq(lambda T: (2.0 - T) - 0.5 * (T ** 4 - 1.0), 1.0, 2.0)
+        np.testing.assert_allclose(f.get_value()[:, 0], 2.0 - (2.0 - Tb) * x, atol=1e3 * EXACT_TOL)
+        self.assertLess(f.get_solver_info()['newton_iterations'], 12)
+
+        def cooling(scheme, nt, n=256, k=1.0e5):
+            sim, x, f = self.slab(n, time_scheme=scheme, conductivity=k, value=1.0)
+            for face in ('x-', 'x+'):
+                f.set_bc(face, 'Radiation', 0.0, coefficient=1.0)
+            for _ in range(nt):
+                f.do_update(0.2 / nt)
+            return f.get_value().mean() - 2.2 ** (-1.0 / 3.0)
+        e20, e40 = cooling('Implicit', 20), cooling('Implicit', 40)
+        self.assertAlmostEqual(e20 / e40, 2.0, delta=0.1)               # first order in time
+        self.assertLess(abs(cooling('Crank-Nicolson', 20)), 0.03 * abs(e20))
+        self.assertLess(abs(cooling('Explicit', 1, 16, 10.0) - cooling('Crank-Nicolson', 200, 16, 10.0)), 1e-4)
+        with self.assertRaises(ValueError):
+            f.set_bc('x-', 'Radiation', 1.0)                            # needs a coefficient
 
     def test_steady_source_order(self):
         # u'' = -2 with u = 0 at both faces gives x (1 - x), with second order errors
@@ -1474,7 +1554,7 @@ class test_field_properties(unittest.TestCase):
         p = np.polyfit(t, r2, 2)
         self.assertAlmostEqual(p[0] / -0.02, 1.0, delta=0.03)
         self.assertAlmostEqual(p[1] / -2.0, 1.0, delta=0.01)
-        self.assertAlmostEqual(sim.get_dtime() * (1.0 + 0.02 * sim.get_time()) / dt0, 1.0, delta=1e-6)
+        self.assertAlmostEqual(sim.get_dtime() * (1.0 + 0.02 * sim.get_time()) / dt0, 1.0, delta=1e3 * EXACT_TOL)
 
     def test_energy_from_field(self):
         # An energy factor and an energy function reading the field both scale the shrinkage rate
@@ -1558,6 +1638,24 @@ class test_field_domains(unittest.TestCase):
         self.assertAlmostEqual(energy / (2.0 * 2.0 * np.pi * R * 0.05), 1.0, delta=0.015)
         with self.assertRaises(ValueError):
             f.set_domain_condition(2, 'Dirichlet', 0.0)                 # domain 2 is mobile
+
+    def test_radiation_surface(self):
+        # A uniform source 1 in a periodic box, removed by a disc radiating to 1: with a high conductivity the
+        # field is nearly uniform at Ts, with 2 pi R (Ts^4 - 1) = 1 - pi R^2
+        R = 0.15
+        err = []
+        for n in (64, 128):
+            sim, r = self.disc(n, R, (0.51, 0.47))
+            f = sim.add_scalar_field('u', time_scheme='Steady', tolerance=self.TOL, conductivity=1.0e3,
+                                     source=1.0, value=1.0)
+            f.set_domain_condition(1, 'Radiation', 1.0, coefficient=1.0)
+            sim.do_field_update()
+            Ts = (1.0 + (1.0 - np.pi * R ** 2) / (2.0 * np.pi * R)) ** 0.25
+            err.append(abs(f.get_value()[r > R].mean() / Ts - 1.0))
+            self.assertLess(f.get_solver_info()['newton_iterations'], 10)
+        self.assertLess(err[1], 2e-3)
+        self.assertLess(err[1], err[0])
+        self.assertEqual(f.get_domain_conditions(), {1: 'Radiation'})
 
     def test_material_domain(self):
         # A circular inclusion with four times the conductivity in a uniform gradient carries the gradient

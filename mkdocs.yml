@@ -145,7 +145,7 @@ nav:
       - Class pylset_pre: api/pylset_pre.md
       - Class pylset_io: api/pylset_io.md
       - Class pylset: api/pylset.md
-      - Class ScalarField: api/pylset_field.md
+      - Class pylset_field: api/pylset_field.md
 
 # Additional settings
 extra:
