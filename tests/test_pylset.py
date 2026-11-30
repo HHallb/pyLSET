@@ -1626,6 +1626,26 @@ class test_field_domains(unittest.TestCase):
         self.assertLess(err[('Dirichlet', 128)], 5e-4)
         self.assertLess(err[('Robin', 128)], 3e-3)
 
+    def test_removed_cells_filled(self):
+        # Cells of a removed 'Neumann' disc take the value of the nearest remaining cell, so that an
+        # Arrhenius mobility of a 'Steady' field, started from zero, stays finite there
+        sim, r = self.disc(64, 0.2, bc_x='Mirror')
+        f = sim.add_scalar_field('T', time_scheme='Steady', tolerance=self.TOL)
+        f.set_bc('x-', 'Dirichlet', 0.8)
+        f.set_bc('x+', 'Dirichlet', 1.0)
+        f.set_domain_condition(1, 'Neumann', 0.0)
+        sim.do_field_update()
+        u = f.get_value()
+        inside = r < 0.2 - 1.0 / 64
+        self.assertGreater(u[inside].min(), 0.8)
+        self.assertLess(u[inside].max(), 1.0)
+        # Each removed cell holds the value of a remaining cell within one grid spacing of the surface
+        rim = u[(r >= 0.2) & (r < 0.2 + 1.5 / 64)]
+        self.assertGreaterEqual(u[inside].min(), rim.min() - 1e-12)
+        self.assertLessEqual(u[inside].max(), rim.max() + 1e-12)
+        sim.set_field_dependence('T', mobility=lambda T: torch.exp(-10.0 * (1.0 / T - 1.0)))
+        self.assertTrue(np.isfinite(sim.get_dtime()) and sim.get_dtime() > 0.0)
+
     def test_neumann_surface_flux(self):
         # A disc surface giving the flux 2 into a periodic box adds the energy 2 (2 pi R) t
         R = 0.15
@@ -1678,6 +1698,213 @@ class test_field_domains(unittest.TestCase):
         energy = (np.where(r < R, 3.0, 1.0) * f.get_value()).sum() / 128 ** 2
         self.assertAlmostEqual(energy / (5.0 * np.pi * R ** 2 * 0.1), 1.0, delta=0.02)
         self.assertEqual(f.get_domain_conditions(), {1: 'Material'})
+
+def icosphere(level):
+    """Vertices on the unit sphere and triangles of a subdivided icosahedron."""
+    t = (1.0 + 5.0 ** 0.5) / 2.0
+    V = np.array([[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+                  [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]], dtype=float)
+    F = np.array([[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2],
+                  [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5],
+                  [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]])
+    V /= np.linalg.norm(V, axis=1)[:, None]
+    for _ in range(level):
+        edges = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+        uniq, inv = np.unique(edges, axis=0, return_inverse=True)
+        mid = V[uniq[:, 0]] + V[uniq[:, 1]]
+        mid /= np.linalg.norm(mid, axis=1)[:, None]
+        m = inv.reshape(-1)[:, None].reshape(3, -1).T + V.shape[0]      # midpoints of edges 01, 12, 20
+        V = np.concatenate([V, mid])
+        a, b, c = F.T
+        F = np.concatenate([np.stack([a, m[:, 0], m[:, 2]], 1), np.stack([b, m[:, 1], m[:, 0]], 1),
+                            np.stack([c, m[:, 2], m[:, 1]], 1), m])
+    return V, F
+
+
+def box_sdf(x, center, half):
+    """Signed distance to an axis aligned box, positive inside."""
+    q = np.stack([np.abs(x[a] - center[a]) - half for a in range(len(x))])
+    return -(np.linalg.norm(np.maximum(q, 0.0), axis=0) + np.minimum(q.max(axis=0), 0.0))
+
+
+CUBE_CELLS = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
+                       [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+
+
+class test_surface(unittest.TestCase):
+
+    def test_sphere(self):
+        # Sphere across the periodic boundaries, as 5120 triangles in both orientations
+        sim = make_sim([32.0] * 3, [32] * 3)
+        V, F = icosphere(4)
+        R, c = 9.0, np.array([2.0, 16.0, 30.0])
+        phi = sim.do_surface_sdf(V * R + c, F)
+        x = sim.get_meshgrid()
+        r2 = 0.0
+        for a in range(3):
+            d = x[a] - c[a]
+            d -= 32.0 * np.round(d / 32.0)
+            r2 = r2 + d * d
+        exact = np.clip(R - np.sqrt(r2), -6.0, 6.0)
+        self.assertLess(np.abs(phi - exact).max(), 0.02)               # the triangles lie within 0.02 of the sphere
+        self.assertTrue(np.all(np.sign(phi[np.abs(exact) > 0.05]) == np.sign(exact[np.abs(exact) > 0.05])))
+        F[::2] = F[::2, ::-1]
+        self.assertLess(np.abs(sim.do_surface_sdf(V * R + c, F) - phi).max(), 1e-12)
+
+    def test_cube_and_square(self):
+        # Edges and vertices on grid lines, so that lines pass exactly through them
+        sim = make_sim([24.0] * 3, [24] * 3, bc_x='Mirror', bc_y='Mirror', bc_z='Mirror')
+        V = np.array([[i, j, k] for i in (0, 1) for j in (0, 1) for k in (0, 1)], dtype=float) * 12.0 + 6.5
+        phi = sim.do_surface_sdf(V, CUBE_CELLS, band_width=4.0)
+        exact = np.clip(box_sdf(sim.get_meshgrid(), [12.5] * 3, 6.0), -4.0, 4.0)
+        self.assertLess(np.abs(phi - exact).max(), 1e-12)
+        sim = make_sim([32.0, 32.0], [32, 32])
+        V = np.array([[8.5, 8.5], [24.5, 8.5], [24.5, 24.5], [8.5, 24.5]])
+        phi = sim.do_surface_sdf(V, np.array([[0, 1], [1, 2], [2, 3], [3, 0]]))
+        exact = np.clip(box_sdf(sim.get_meshgrid(), [16.5] * 2, 8.0), -6.0, 6.0)
+        self.assertLess(np.abs(phi - exact).max(), 1e-12)
+
+    def test_disc_periodic(self):
+        sim = make_sim([64.0, 48.0], [64, 48])
+        n, R, c = 300, 14.0, np.array([60.0, 3.0])
+        th = 2.0 * np.pi * np.arange(n) / n
+        V = np.stack([R * np.cos(th), R * np.sin(th)], axis=1) + c
+        phi = sim.do_surface_sdf(V, np.stack([np.arange(n), (np.arange(n) + 1) % n], axis=1))
+        x = sim.get_meshgrid()
+        r2 = 0.0
+        for a, L in enumerate((64.0, 48.0)):
+            d = x[a] - c[a]
+            d -= L * np.round(d / L)
+            r2 = r2 + d * d
+        exact = np.clip(R - np.sqrt(r2), -6.0, 6.0)
+        self.assertLess(np.abs(phi - exact).max(), R * (1.0 - np.cos(np.pi / n)) + 1e-12)
+
+    def test_open_surface(self):
+        sim = make_sim([32.0] * 3, [32] * 3)
+        V, F = icosphere(2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            phi = sim.do_surface_sdf(V * 10.0 + 16.0, F[3:])
+        self.assertIn('does not seem to be closed', out.getvalue())
+        self.assertGreater(phi[16, 16, 16], 0.0)
+        with self.assertRaises(ValueError):
+            sim.do_surface_sdf(V, F[:, :2])
+        sim.set_band_width(None)
+        with self.assertRaises(ValueError):
+            sim.do_surface_sdf(V * 10.0 + 16.0, F)
+
+    def test_exact_sdf_in_do_sdf(self):
+        # Polycrystal around an immobile disc with the exact distance to its surface
+        sim = make_sim([64.0, 64.0], [64, 64], use_coloring=True)
+        n, R = 200, 12.3
+        th = 2.0 * np.pi * np.arange(n) / n
+        V = np.stack([R * np.cos(th), R * np.sin(th)], axis=1) + 32.0
+        sdf = sim.do_surface_sdf(V, np.stack([np.arange(n), (np.arange(n) + 1) % n], axis=1))
+        grains = sim.do_voronoi_labels(12, seed=2)
+        labels = np.where(sdf > 0, 99, grains)
+        phi = sim.do_sdf(labels, immobile_ids=[99], exact_sdf={99: sdf})
+        k = int(sim.get_domain_field()[sim.get_domain_ids() == 99][0])
+        self.assertLess(np.abs(phi[k] - sdf).max(), 1e-12)
+        # The mobile domains are unchanged
+        ref = sim.do_sdf(labels, immobile_ids=[99])
+        others = [j for j in range(phi.shape[0]) if j != k]
+        self.assertLess(np.abs(phi[others] - ref[others]).max(), 1e-12)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sim.do_sdf(np.where(sdf > 3.0, 99, grains), immobile_ids=[99], exact_sdf={99: sdf})
+        self.assertIn('differ from the sign', out.getvalue())
+        with self.assertRaises(ValueError):
+            sim.do_sdf(labels, exact_sdf={1234: sdf})
+        with self.assertRaises(ValueError):
+            sim.do_sdf(labels, exact_sdf={99: sdf[:10]})
+
+    def test_load_stl_vtp(self):
+        sim = make_sim([24.0] * 3, [24] * 3, bc_x='Mirror', bc_y='Mirror', bc_z='Mirror')
+        V = np.array([[i, j, k] for i in (0, 1) for j in (0, 1) for k in (0, 1)], dtype=float)
+        tri = V[CUBE_CELLS]
+        with tempfile.TemporaryDirectory() as tmp:
+            # Binary and ASCII STL of a unit cube, scaled and moved into the domain
+            rec = np.zeros(12, dtype=np.dtype([('normal', '<f4', 3), ('v', '<f4', (3, 3)), ('attr', '<u2')]))
+            rec['v'] = tri
+            with open(os.path.join(tmp, 'cube_b.stl'), 'wb') as f:
+                f.write(b'\0' * 80 + np.uint32(12).tobytes() + rec.tobytes())
+            with open(os.path.join(tmp, 'cube_a.stl'), 'w') as f:
+                f.write('solid cube\n')
+                for t in tri:
+                    f.write(' facet normal 0 0 0\n  outer loop\n')
+                    for v in t:
+                        f.write(f'   vertex {v[0]} {v[1]} {v[2]}\n')
+                    f.write('  endloop\n endfacet\n')
+                f.write('endsolid cube\n')
+            exact = np.clip(box_sdf(sim.get_meshgrid(), [12.5] * 3, 6.0), -6.0, 6.0)
+            for name in ('cube_b.stl', 'cube_a.stl'):
+                Vs, Cs = sim.load_surface(os.path.join(tmp, name), scale=12.0, offset=[6.5] * 3)
+                self.assertEqual(Vs.shape, (8, 3))
+                self.assertEqual(Cs.shape, (12, 3))
+                self.assertLess(np.abs(sim.do_surface_sdf(Vs, Cs) - exact).max(), 1e-12)
+            # VTK polygon data with quadrilateral faces
+            import vtk
+            quads = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+            pts, polys = vtk.vtkPoints(), vtk.vtkCellArray()
+            for v in V:
+                pts.InsertNextPoint(*v)
+            for q in quads:
+                polys.InsertNextCell(4, q)
+            pd = vtk.vtkPolyData()
+            pd.SetPoints(pts)
+            pd.SetPolys(polys)
+            w = vtk.vtkXMLPolyDataWriter()
+            w.SetFileName(os.path.join(tmp, 'cube.vtp'))
+            w.SetInputData(pd)
+            w.Write()
+            Vs, Cs = sim.load_surface(os.path.join(tmp, 'cube.vtp'), scale=12.0, offset=[6.5] * 3)
+            self.assertEqual(Cs.shape, (12, 3))
+            self.assertLess(np.abs(sim.do_surface_sdf(Vs, Cs) - exact).max(), 1e-12)
+            sim2 = make_sim([16.0, 16.0], [16, 16])
+            with self.assertRaises(ValueError):
+                sim2.load_surface(os.path.join(tmp, 'cube_b.stl'))
+            open(os.path.join(tmp, 'cube.xyz'), 'w').close()
+            with self.assertRaises(ValueError):
+                sim.load_surface(os.path.join(tmp, 'cube.xyz'))
+
+    @unittest.skipUnless(HAVE_GMSH, 'gmsh not installed')
+    def test_load_gmsh(self):
+        import gmsh
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2D: a circle in a .geo file, meshed with the grid spacing
+            geo = os.path.join(tmp, 'circle.geo')
+            with open(geo, 'w') as f:
+                f.write('SetFactory("OpenCASCADE");\nCircle(1) = {0, 0, 0, 10};\nPhysical Curve("wall") = {1};\n')
+            sim = make_sim([48.0, 48.0], [48, 48])
+            V, C = sim.load_surface(geo, offset=[24.0, 24.0])
+            self.assertEqual(C.shape[1], 2)
+            x = sim.get_meshgrid()
+            exact = np.clip(10.0 - np.hypot(x[0] - 24.0, x[1] - 24.0), -6.0, 6.0)
+            self.assertLess(np.abs(sim.do_surface_sdf(V, C) - exact).max(), 0.02)
+            # 3D: a sphere and a box as two physical groups of a .msh file, in millimeters
+            gmsh.initialize(readConfigFiles=False)
+            gmsh.option.setNumber('General.Terminal', 0)
+            gmsh.model.add('two')
+            gmsh.model.occ.addSphere(0.0, 0.0, 0.0, 0.6, 1)
+            gmsh.model.occ.addBox(1.0, -0.5, -0.5, 1.0, 1.0, 1.0, 2)
+            gmsh.model.occ.synchronize()
+            gmsh.model.addPhysicalGroup(2, [s for d, s in gmsh.model.getBoundary([(3, 1)])], 5, name='ball')
+            gmsh.model.addPhysicalGroup(2, [s for d, s in gmsh.model.getBoundary([(3, 2)])], 6, name='block')
+            gmsh.option.setNumber('Mesh.MeshSizeMax', 0.05)
+            gmsh.model.mesh.generate(2)
+            msh = os.path.join(tmp, 'two.msh')
+            gmsh.write(msh)
+            gmsh.finalize()
+            sim = make_sim([40.0, 24.0, 24.0], [40, 24, 24], bc_x='Mirror')
+            V, C = sim.load_surface(msh, scale=10.0, offset=[10.0, 12.0, 12.0], group='ball')
+            x = sim.get_meshgrid()
+            r = np.sqrt((x[0] - 10.0) ** 2 + (x[1] - 12.0) ** 2 + (x[2] - 12.0) ** 2)
+            self.assertLess(np.abs(sim.do_surface_sdf(V, C) - np.clip(6.0 - r, -6.0, 6.0)).max(), 0.03)
+            V, C = sim.load_surface(msh, scale=10.0, offset=[10.0, 12.0, 12.0], group=6)
+            exact = np.clip(box_sdf(x, [25.0, 12.0, 12.0], 5.0), -6.0, 6.0)
+            self.assertLess(np.abs(sim.do_surface_sdf(V, C) - exact).max(), 1e-9)
+            with self.assertRaises(ValueError):
+                sim.load_surface(msh, group='missing')
 
 
 if __name__ == '__main__':

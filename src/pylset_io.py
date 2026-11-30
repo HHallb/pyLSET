@@ -6,9 +6,10 @@ import numpy as np
 import torch
 import os
 import json
+import re
 import time
 from scipy import ndimage as ndi
-from typing import Union, List, Dict, Any, Optional, Sequence
+from typing import Union, List, Dict, Any, Optional, Sequence, Tuple
 from pylset_pre import setup_pre
 
 PYLSET_HDF5_SCHEMA = '1.1.0'
@@ -780,6 +781,95 @@ class setup_io(setup_pre):
 
 # =====================================================================================
 
+    def load_surface(self, filename: str, scale: float = 1.0, offset: Optional[Sequence[float]] = None,
+                     group: Union[str, int, None] = None,
+                     mesh_size: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Read a surface as line segments (2D) or triangles (3D) for `do_surface_sdf()`.
+
+        The format follows from the extension of the file name.
+
+        - '.stl': STL, ASCII or binary. Triangles, so 3D only.
+        - '.vtp': VTK polygon data. Lines in 2D and polygons in 3D, which are
+          split into triangles.
+        - '.msh': Gmsh mesh. Line elements in 2D, and triangles and quadrangles
+          in 3D, which are split into triangles. Only the corner nodes of
+          elements of higher order are used.
+        - '.geo', '.step', '.stp', '.iges', '.igs', '.brep': Gmsh geometry or
+          CAD files, whose curves (2D) or surfaces (3D) are first meshed by Gmsh
+          with elements of size `mesh_size`.
+
+        The Gmsh formats need the `gmsh` package. In 2D, the third coordinate
+        of the vertices must be constant and is dropped.
+
+        Parameters
+        ----------
+        filename : str
+            Name of the file.
+        scale : float, optional
+            Factor applied to the coordinates of the file, for example to
+            convert millimeters to grid units.
+        offset : sequence of float, optional
+            Added to the coordinates after scaling, so that the surface lands at
+            the right place in the domain.
+        group : str or int, optional
+            Name or tag of a physical group in a Gmsh file. Only its elements are
+            read. Defaults to all elements of the dimension of the surface.
+        mesh_size : float, optional
+            Element size in the units of the file when Gmsh meshes a geometry
+            or CAD file. Defaults to the smallest grid spacing divided by `scale`,
+            which keeps the difference between a curved surface and its triangles
+            to a small fraction of a grid spacing.
+
+        Returns
+        -------
+        vertices : ndarray of float, shape (n_vertices, ndim)
+            Vertex coordinates in the coordinates of the grid.
+        cells : ndarray of int, shape (n_cells, ndim)
+            Vertex indices of the segments (2D) or triangles (3D).
+
+        Raises
+        ------
+        ValueError
+            If the format is not known, does not fit the dimension of the
+            simulation or holds no elements of the requested kind.
+        """
+        nd = self._ndim
+        ext = os.path.splitext(filename)[1].lower()
+        if not os.path.isfile(filename):
+            raise FileNotFoundError(f"No such file: '{filename}'")
+        if ext == '.stl':
+            if nd != 3:
+                raise ValueError("STL files hold triangles and can only be used in 3D")
+            V, C = _read_stl(filename)
+        elif ext == '.vtp':
+            V, C = _read_vtp(filename, nd)
+        elif ext in ('.msh', '.geo', '.step', '.stp', '.iges', '.igs', '.brep'):
+            size = float(np.min(self._ddiv)) / float(scale) if mesh_size is None else float(mesh_size)
+            V, C = _read_gmsh(filename, nd, group, None if ext == '.msh' else size)
+        else:
+            raise ValueError(f"Unknown surface format '{ext}', valid choices are '.stl', '.vtp', '.msh', "
+                             "'.geo', '.step', '.stp', '.iges', '.igs' and '.brep'")
+        if C.shape[0] == 0:
+            raise ValueError(f"'{filename}' holds no {'line segments' if nd == 2 else 'triangles'}")
+        if nd == 2:
+            z = V[:, 2]
+            if np.ptp(z) > 1.0e-9 * max(1.0, float(np.ptp(V[:, :2]))):
+                raise ValueError("The vertices of a 2D surface must have a constant third coordinate")
+            V = V[:, :2]
+        # Merge repeated vertices, which STL files and split polygons contain
+        V, inverse = np.unique(V, axis=0, return_inverse=True)
+        C = inverse.reshape(-1)[C]
+        V = V * float(scale)
+        if offset is not None:
+            offset = np.asarray(offset, dtype=float)
+            if offset.shape != (nd,):
+                raise ValueError(f"offset must have {nd} values")
+            V = V + offset
+        return V, C.astype(np.int64)
+
+# =====================================================================================
+
     def write_info_file(self, filename: str = 'pylset_simulation.txt') -> None:
         """
         Write a text file with the simulation configuration and grid information.
@@ -987,3 +1077,119 @@ def _mesh_domain_worker(task):
         return d, None, None
     finally:
         gmsh.finalize()
+
+
+# =====================================================================================
+# Readers of surface files for load_surface(). Each returns (vertices (n, 3), cells (m, k)).
+
+def _read_stl(filename):
+    """Triangles of an ASCII or binary STL file."""
+    with open(filename, 'rb') as f:
+        data = f.read()
+    if len(data) >= 84:
+        n = int.from_bytes(data[80:84], 'little')
+        if len(data) == 84 + 50 * n:
+            rec = np.frombuffer(data, dtype=np.dtype([('normal', '<f4', 3), ('v', '<f4', (3, 3)), ('attr', '<u2')]),
+                                count=n, offset=84)
+            V = rec['v'].astype(float).reshape(-1, 3)
+            return V, np.arange(V.shape[0]).reshape(-1, 3)
+    text = data.decode('ascii', errors='replace')
+    if not text.lstrip().lower().startswith('solid'):
+        raise ValueError(f"'{filename}' is neither a binary nor an ASCII STL file")
+    vals = re.findall(r'vertex\s+(\S+)\s+(\S+)\s+(\S+)', text)
+    if len(vals) % 3:
+        raise ValueError(f"'{filename}' has a number of vertices that is not a multiple of 3")
+    V = np.array(vals, dtype=float).reshape(-1, 3)
+    return V, np.arange(V.shape[0]).reshape(-1, 3)
+
+
+def _read_vtp(filename, nd):
+    """Lines (2D) or polygons split into triangles (3D) of a VTK polygon data file."""
+    import vtk
+    from vtk.util import numpy_support
+    reader = vtk.vtkXMLPolyDataReader()
+    reader.SetFileName(filename)
+    reader.Update()
+    poly = reader.GetOutput()
+    if poly.GetNumberOfPoints() == 0:
+        return np.zeros((0, 3)), np.zeros((0, nd), dtype=np.int64)
+    if nd == 3:
+        tri = vtk.vtkTriangleFilter()
+        tri.SetInputData(poly)
+        tri.PassLinesOff()
+        tri.PassVertsOff()
+        tri.Update()
+        poly = tri.GetOutput()
+        cells = poly.GetPolys()
+    else:
+        cells = poly.GetLines()
+    V = numpy_support.vtk_to_numpy(poly.GetPoints().GetData()).astype(float)
+    offsets = numpy_support.vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
+    conn = numpy_support.vtk_to_numpy(cells.GetConnectivityArray()).astype(np.int64)
+    if nd == 3:
+        return V, conn.reshape(-1, 3)
+    # Polylines become their segments
+    segs = [np.stack([conn[s:e - 1], conn[s + 1:e]], axis=1) for s, e in zip(offsets[:-1], offsets[1:]) if e - s >= 2]
+    return V, np.concatenate(segs) if segs else np.zeros((0, 2), dtype=np.int64)
+
+
+def _read_gmsh(filename, nd, group, mesh_size):
+    """Elements of dimension nd - 1 of a Gmsh file, meshed first if mesh_size is given."""
+    import gmsh
+    own = not gmsh.isInitialized()
+    if own:
+        gmsh.initialize(readConfigFiles=False)
+    else:
+        previous = gmsh.model.getCurrent()
+    try:
+        gmsh.option.setNumber('General.Terminal', 0)
+        gmsh.model.add('pylset_surface')
+        dim = nd - 1
+        try:
+            gmsh.merge(filename)
+            if mesh_size is not None:
+                gmsh.option.setNumber('Mesh.MeshSizeMax', mesh_size)
+                gmsh.model.mesh.generate(dim)
+        except Exception as e:
+            raise ValueError(f"Gmsh could not read or mesh '{filename}': {e}") from e
+        if group is None:
+            entities = [t for _, t in gmsh.model.getEntities(dim)]
+        else:
+            tag = None
+            for d, t in gmsh.model.getPhysicalGroups(dim):
+                if (isinstance(group, str) and gmsh.model.getPhysicalName(d, t) == group) or \
+                   (not isinstance(group, str) and t == int(group)):
+                    tag = t
+            if tag is None:
+                names = [gmsh.model.getPhysicalName(d, t) or str(t) for d, t in gmsh.model.getPhysicalGroups(dim)]
+                raise ValueError(f"No physical group '{group}' of dimension {dim} in '{filename}', "
+                                 f"available: {', '.join(names) or 'none'}")
+            entities = list(gmsh.model.getEntitiesForPhysicalGroup(dim, tag))
+        node_tags, coords, _ = gmsh.model.mesh.getNodes()
+        index = np.full(int(node_tags.max()) + 1 if node_tags.size else 1, -1, dtype=np.int64)
+        index[node_tags.astype(np.int64)] = np.arange(node_tags.size)
+        V = coords.reshape(-1, 3).astype(float)
+        cells = []
+        for ent in entities:
+            types, _, nodes = gmsh.model.mesh.getElements(dim, ent)
+            for typ, nt in zip(types, nodes):
+                _, edim, _, n_nodes, _, n_primary = gmsh.model.mesh.getElementProperties(typ)
+                if edim != dim:
+                    continue
+                corner = index[np.asarray(nt, dtype=np.int64).reshape(-1, n_nodes)[:, :n_primary]]
+                if dim == 1:
+                    cells.append(corner[:, :2])
+                elif n_primary == 3:
+                    cells.append(corner)
+                elif n_primary == 4:
+                    cells.append(corner[:, [0, 1, 2]])
+                    cells.append(corner[:, [0, 2, 3]])
+        C = np.concatenate(cells) if cells else np.zeros((0, nd), dtype=np.int64)
+        return V, C
+    finally:
+        if own:
+            gmsh.finalize()
+        else:
+            gmsh.model.remove()
+            if previous:
+                gmsh.model.setCurrent(previous)

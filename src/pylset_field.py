@@ -5,6 +5,7 @@
 import inspect
 import numpy as np
 import torch
+from scipy import ndimage as ndi
 from typing import Union, List, Optional, Dict, Any, Callable, Tuple
 
 FACES = ('x-', 'x+', 'y-', 'y+', 'z-', 'z+')
@@ -774,6 +775,8 @@ class setup_field:
             surface gives the flux `coefficient (value - u)`) or 'Radiation' (the
             surface gives the flux `coefficient (value^4 - u^4)`, see `set_bc()`). None removes the
             condition, so that the domain is ordinary material again. The case is ignored.
+            After each update, the cells of a removed domain hold the surface
+            value ('Dirichlet') or the value of the nearest remaining cell.
         value : float or callable, optional
             Surface value or flux, a number or a function of the time `f(t)`.
         coefficient : float or callable, optional
@@ -892,6 +895,17 @@ class setup_field:
         geo['removed'] = removed
         if removed is not None:
             geo['remaining'] = (~removed).to(self._u_d.dtype)
+            # Removed cells of domains other than 'Dirichlet' take the value of the nearest remaining cell
+            fill = torch.zeros_like(removed)
+            for d, inside in geo['inside'].items():
+                if self._domain_conditions[d]['kind'] != 'Dirichlet':
+                    fill |= inside
+            if bool(fill.any()) and not bool(removed.all()):
+                _, ind = ndi.distance_transform_edt(removed.cpu().numpy(), sampling=self._h, return_indices=True)
+                cells = np.flatnonzero(fill.cpu().numpy())
+                source = np.ravel_multi_index(tuple(ind), tuple(self._ndiv)).ravel()[cells]
+                geo['fill'] = (torch.as_tensor(cells, device=removed.device),
+                               torch.as_tensor(source, device=removed.device))
         self._geometry, self._geometry_key = geo, key
         return geo
 
@@ -1390,5 +1404,9 @@ class setup_field:
                 if cond['kind'] == 'Dirichlet':                         # removed domains show their surface value
                     v = cond['value'](t0 + dtime) if callable(cond['value']) else cond['value']
                     self._u_d.masked_fill_(inside, float(v))
+            if 'fill' in geo:
+                cells, source = geo['fill']
+                flat = self._u_d.view(-1)
+                flat[cells] = flat[source]
         self._time = t0 + dtime
         self._solved = True

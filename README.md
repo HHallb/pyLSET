@@ -14,14 +14,14 @@ pyLSET is a Python package for level set simulations of interface networks in 2D
 - Fixed Cartesian grids in 2D and 3D, with the dimensionality set by the input data.
 - Periodic or mirror boundary conditions, set independently along each axis.
 - One signed distance function `phi` per domain, positive inside, or optional coloring that stores domains that are not neighbors in shared fields to reduce memory use, with dynamic recoloring that prevents domains sharing a field from merging.
-- Signed distance fields from pixel or voxel label arrays (for example grain maps from diffraction contrast tomography) with the methods 'EDT', 'FMM', 'FSM' and 'Brute'.
+- Signed distance fields from pixel or voxel label arrays (for example grain maps from diffraction contrast tomography) with the methods 'EDT', 'FMM', 'FSM' and 'Brute', and exact signed distances to surfaces read from STL, VTK, Gmsh and CAD files.
 - Curvature driven evolution with explicit strong stability preserving Runge–Kutta schemes and an automatic time step.
-- Interface mobility and energy as constants, fields or functions of the two domains and the interface normal, with neighbor identification at junctions, misorientation utilities (Read–Shockley energy, sigmoidal mobility) and 'Heterogeneous', 'Gradient' and 'Stiffness' (inclination dependent, 2D) formulations.
+- Interface mobility and energy as constants, fields or functions of the two domains and the interface normal, with neighbor identification at junctions, misorientation utilities (Read–Shockley energy, sigmoidal mobility) and 'Heterogeneous', 'Gradient' and 'Stiffness' (inclination dependent) formulations.
 - Reinitialization by a second order reinitialization equation with subcell resolution ('PDE'), fast sweeping ('FSM'), fast marching ('FMM') or exact distances to the extracted interface ('Brute').
 - Interaction correction of voids and overlaps by projection ('MBO', 'Losasso') or by source terms ('Lagrange' with a global multiplier, 'Source' with per domain weights). With an energy function, the 'Source' weights near junctions follow from the local pair energies, which reproduces the equilibrium junction angles and the junction speed of unequal energies (see example 02).
 - Stored energy per domain as an additional driving force, so that domains grow into neighbors with higher stored energy, as in recrystallization.
-- Advection of the interfaces by a prescribed velocity field, given as arrays or as a function of position and time, with first order upwind, second order ENO or fifth order WENO differences (with the weights of Jiang and Peng or, by default, of Borges et al.).
-- A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a Neumann contact condition (zero normal derivative, so that interfaces meet immobile surfaces at 90 degrees) or a Dirichlet contact condition (interfaces pinned where they meet immobile surfaces).
+- Advection of the interfaces by a prescribed velocity field, given as arrays or as a function of position and time, with first order upwind, second order ENO or fifth order WENO differences.
+- A flag per domain stating whether its level set is evolved or immobile, for free surfaces, particles or inclusions, with a Neumann or Dirichlet contact condition.
 - CPU or GPU execution and selectable floating point precision.
 - Output of grid data (`.vti`), interfaces (`.vtp`) and time series (`.pvd`) for post-processing in software handling VTK-formatted files, and a pyLSET HDF5 format for checkpoints, post-processing and restarts.
 
@@ -33,7 +33,7 @@ From the repository folder:
 pip install -e .
 ```
 
-Optional dependencies are installed with `pip install -e ".[fmm]"` (scikit-fmm for the 'FMM' method), `".[edt]"` (a faster multilabel EDT), `".[mesh]"` (Gmsh for `mesh_domain()`), `".[test]"` and `".[docs]"`.
+Optional dependencies are installed with `pip install -e ".[fmm]"` (scikit-fmm for the 'FMM' method), `".[edt]"` (a faster multilabel EDT), `".[mesh]"` (Gmsh for `mesh_domain()` and the Gmsh and CAD formats of `load_surface()`), `".[test]"` and `".[docs]"`.
 
 ## Quick start
 
@@ -56,7 +56,20 @@ sim.write_vtk_image('grains', [sim.get_phi_max(), sim.get_domain_map()], ['phi_m
 sim.write_vtk_interfaces('grain_boundaries')
 ```
 
-See `examples/` for Jupyter notebooks and `docs/` for the documentation, which is built with `mkdocs serve`.
+The documentation in `docs/` is built with `mkdocs serve`.
+
+## Examples
+
+The folder `examples` holds Jupyter notebooks, described in more detail in `docs/examples.md`.
+
+| Notebook                      | Content                                                                                                            |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `ex01_basic_2d.ipynb`         | A shrinking circle compared with the exact area rate, and grain growth in a Voronoi polycrystal with coloring      |
+| `ex02_triple_junction.ipynb`  | A traveling T junction with anisotropic grain boundary energy, compared with the analytical traveling wave         |
+| `ex03_advection.ipynb`        | Zalesak's slotted disc and the single vortex, advected by prescribed velocity fields                               |
+| `ex04_temperature.ipynb`      | Grain growth in a steady temperature gradient, and recrystallization behind a scanned heat source                  |
+| `ex05_hdf5.ipynb`             | Checkpoints in HDF5 files, post-processing and a run continued from a checkpoint                                   |
+| `ex06_surface_geometry.ipynb` | Geometry from Gmsh, STEP and STL files with exact signed distances, with hot pins in a polycrystal and a radiating part |
 
 ## Tests
 

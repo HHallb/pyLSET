@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # See LICENSE file for full license text
 
+import itertools
 import numpy as np
 import os
 import torch
@@ -470,7 +471,8 @@ class setup_pre(setup_base):
 
     def do_sdf(self, labels: np.ndarray, method: Optional[str] = None, band_width: Optional[float] = None,
                immobile_ids: Optional[Sequence[int]] = None, use_coloring: Optional[bool] = None,
-               pinned_labels: Optional[np.ndarray] = None) -> np.ndarray:
+               pinned_labels: Optional[np.ndarray] = None,
+               exact_sdf: Optional[Dict[int, np.ndarray]] = None) -> np.ndarray:
         """
         Generate signed distance fields from a pixel (2D) or voxel (3D) label array.
 
@@ -510,6 +512,16 @@ class setup_pre(setup_base):
             interfaces between mobile domains continue into the immobile domains
             and stay fixed where they meet them. Values outside immobile domains
             are not used.
+        exact_sdf : dict of int to ndarray, optional
+            Signed distance fields of shape ndiv, positive inside, for some of
+            the domains, for example from `do_surface_sdf()` or from an analytic
+            expression. They are used in place of the distance computed from the
+            labels, which puts the boundary on the cell faces. This matters
+            mainly for immobile domains with a condition of a scalar field on
+            their surface. The labels still register the domains and should agree
+            with the sign of each field, for example
+            `labels = np.where(sdf > 0, domain_id, labels)`. A warning is printed
+            where they differ farther than one grid spacing from the surface.
 
         Returns
         -------
@@ -519,13 +531,27 @@ class setup_pre(setup_base):
         Raises
         ------
         ValueError
-            If the shape of `labels` does not match the grid.
+            If the shape of `labels` does not match the grid, or if `exact_sdf`
+            holds a domain that is not in `labels` or a field of the wrong shape.
         """
         if self._verbose:
             tstart = time.time()
         labels = np.asarray(labels)
         if tuple(labels.shape) != tuple(self._ndiv):
             raise ValueError(f"labels must have shape {tuple(self._ndiv)}, got {labels.shape}")
+        exact = {} if exact_sdf is None else {int(d): np.asarray(f, dtype=float) for d, f in exact_sdf.items()}
+        if exact:
+            present = np.unique(labels)
+            h_max = float(np.max(self._ddiv))
+            for d, f in exact.items():
+                if d not in present:
+                    raise ValueError(f"exact_sdf holds domain {d}, which is not in labels")
+                if tuple(f.shape) != tuple(self._ndiv):
+                    raise ValueError(f"exact_sdf of domain {d} must have shape {tuple(self._ndiv)}, got {f.shape}")
+                n_diff = int(np.count_nonzero(((f > h_max) & (labels != d)) | ((f < -h_max) & (labels == d))))
+                if n_diff:
+                    print(f"Warning: the labels of domain {d} differ from the sign of its exact_sdf at {n_diff} "
+                          "points farther than one grid spacing from its surface")
         method = self._check_sdf_method(self._sdf_method if method is None else method)
         if use_coloring is None:
             use_coloring = self._use_coloring
@@ -545,12 +571,22 @@ class setup_pre(setup_base):
         def build(k):
             ids_k = self._domain_ids[self._domain_field == k]
             mobile_k = bool(self._domain_mobile[self._domain_field == k].any())
-            mask  = np.isin(labels_mobile if mobile_k else labels, ids_k)
-            if method == 'EDT':
-                phi[k] = self._get_sdf_edt(mask, band)
+            ids_exact = [int(d) for d in ids_k if int(d) in exact]
+            ids_rest  = [d for d in ids_k if int(d) not in exact]
+            if ids_rest:
+                mask = np.isin(labels_mobile if mobile_k else labels, ids_rest)
+                if method == 'EDT':
+                    phi[k] = self._get_sdf_edt(mask, band)
+                else:
+                    phi0 = np.where(mask, 0.5, -0.5)
+                    phi[k] = self.get_sdf_from_field(phi0, method=method, band=band)
             else:
-                phi0 = np.where(mask, 0.5, -0.5)
-                phi[k] = self.get_sdf_from_field(phi0, method=method, band=band)
+                phi[k] = -np.inf
+            # Domains sharing a field are apart, so the field is the largest of their distances
+            for d in ids_exact:
+                np.maximum(phi[k], exact[d], out=phi[k])
+            if ids_exact and band is not None:
+                np.clip(phi[k], -band, band, out=phi[k])
         if method == 'EDT' and n_fields > 1:
             # The distance transforms release the GIL, so the fields are built in parallel threads
             from concurrent.futures import ThreadPoolExecutor
@@ -613,6 +649,339 @@ class setup_pre(setup_base):
         if band is not None:
             np.clip(phi, -band, band, out=phi)
         return phi.astype(self._dtype_cpu, copy=False)
+
+# =====================================================================================
+
+    def do_surface_sdf(self, vertices: np.ndarray, cells: np.ndarray,
+                       band_width: Optional[float] = None) -> np.ndarray:
+        """
+        Signed distance on the grid to a closed surface given as a mesh.
+
+        The surface is made of line segments in 2D or triangles in 3D, for
+        example read by `load_surface()`. Within the band, the value at each grid
+        point is the exact distance to the nearest segment or triangle. Outside
+        the band it is plus or minus the band half width. The value is positive
+        inside the surface. The inside is found by counting the crossings of the
+        surface along the grid lines in each axis direction, so the orientation of
+        the cells does not matter, and the result is the majority over the axes.
+        A surface that is not closed gives a warning.
+
+        The result can be given to `do_sdf()` through `exact_sdf`, for example for
+        an immobile domain with a condition of a scalar field on its surface.
+        Periodic axes wrap the surface around, so it may extend beyond the
+        domain along them. Along other axes, parts of the surface outside the
+        domain still count for the inside.
+
+        Parameters
+        ----------
+        vertices : ndarray of float, shape (n_vertices, ndim)
+            Vertex coordinates, in the coordinates of the grid where the cell
+            centers lie at `(i + 1/2)*ddiv`.
+        cells : ndarray of int, shape (n_cells, ndim)
+            Vertex indices of the segments (2D) or triangles (3D).
+        band_width : float, optional
+            Half width, in units of the largest grid spacing, of the band in which
+            the distance is computed. Defaults to the configuration value
+            `band_width`.
+
+        Returns
+        -------
+        phi : ndarray of float, shape ndiv
+            Signed distance to the surface, positive inside.
+
+        Raises
+        ------
+        ValueError
+            If the arrays have the wrong shape or no band width is set.
+        """
+        if self._verbose:
+            tstart = time.time()
+        band = self._get_band_distance(band_width)
+        if band is None:
+            raise ValueError("do_surface_sdf() needs a band width, since the distance is computed within the band")
+        nd = self._ndim
+        V = np.asarray(vertices, dtype=float)
+        C = np.asarray(cells, dtype=np.int64)
+        if V.ndim != 2 or V.shape[1] != nd:
+            raise ValueError(f"vertices must have shape (n_vertices, {nd}), got {V.shape}")
+        if C.ndim != 2 or C.shape[1] != nd:
+            kind = 'segments' if nd == 2 else 'triangles'
+            raise ValueError(f"cells must have shape (n_cells, {nd}) for {kind} in {nd}D, got {C.shape}")
+        if C.shape[0] == 0:
+            raise ValueError("The surface has no cells")
+        if C.min() < 0 or C.max() >= V.shape[0]:
+            raise ValueError("cells refer to vertices that do not exist")
+        P = self._split_surface_cells(V[C], float(np.min(self._ddiv)))
+        P = torch.as_tensor(P, dtype=torch.float64, device=self._device)
+        d = torch.sqrt(self._get_surface_distance2(P, band)).clamp_max(band)
+        inside, disagree, n_odd = self._get_surface_inside(P)
+        # Points on the surface may fall on either side, which does not matter at distance zero
+        n_disagree = int((disagree.reshape(-1) & (d > 1.0e-6 * float(np.min(self._ddiv)))).sum())
+        if n_odd or n_disagree:
+            print(f"Warning: the surface does not seem to be closed. {n_odd} grid lines cross it an odd number "
+                  f"of times, and the axis directions disagree on the inside at {n_disagree} grid points.")
+        phi = torch.where(inside.reshape(-1), d, -d).reshape(tuple(int(n) for n in self._ndiv))
+        if self._verbose:
+            print(f'Time to compute the signed distance to {C.shape[0]} surface cells '
+                  f'({P.shape[0]} after splitting): {time.time() - tstart:.3f} s')
+        return phi.cpu().numpy().astype(self._dtype_cpu, copy=False)
+
+# =====================================================================================
+
+    def _split_surface_cells(self, P: np.ndarray, size: float, max_cells: int = 50_000_000) -> np.ndarray:
+        """
+        Split segments or triangles until no edge is longer than `size`.
+
+        Segments are divided evenly. Triangles are bisected at their longest edge
+        (Rivara 1984), which keeps their shapes and splits thin triangles along
+        their length only. The pieces cover the same surface, so distances and
+        crossings are unchanged, and every piece then spans at most one grid
+        spacing along each axis.
+
+        Parameters
+        ----------
+        P : ndarray of float, shape (n, ndim, ndim)
+            Vertex coordinates of each cell.
+        size : float
+            Largest edge length.
+
+        Returns
+        -------
+        P : ndarray of float, shape (m, ndim, ndim)
+            Vertex coordinates of the pieces.
+        """
+        P = np.ascontiguousarray(P, dtype=float)
+        if self._ndim == 2:
+            length = np.linalg.norm(P[:, 1] - P[:, 0], axis=1)
+            m = np.maximum(1, np.ceil(length / size)).astype(np.int64)
+            if int(m.sum()) > max_cells:
+                raise ValueError(f"The surface would be split into {int(m.sum())} segments. "
+                                 "Check the scale of the vertex coordinates.")
+            idx = np.repeat(np.arange(P.shape[0]), m)
+            k = np.arange(idx.size) - np.repeat(np.cumsum(m) - m, m)
+            t0 = (k / m[idx])[:, None]
+            t1 = ((k + 1) / m[idx])[:, None]
+            a, b = P[idx, 0], P[idx, 1]
+            # (1 - t)a + tb keeps the end points exact and shared points identical
+            return np.stack([(1.0 - t0) * a + t0 * b, (1.0 - t1) * a + t1 * b], axis=1)
+        done, n_done = [], 0
+        while P.shape[0]:
+            e = np.stack([np.linalg.norm(P[:, (j + 1) % 3] - P[:, j], axis=1) for j in range(3)], axis=1)
+            small = e.max(axis=1) <= size
+            done.append(P[small])
+            n_done += int(small.sum())
+            P, e = P[~small], e[~small]
+            if n_done + 2 * P.shape[0] > max_cells:
+                raise ValueError(f"The surface would be split into more than {max_cells} triangles. "
+                                 "Check the scale of the vertex coordinates.")
+            if P.shape[0] == 0:
+                break
+            k = np.argmax(e, axis=1)                                  # longest edge joins vertices k and k+1
+            r = np.stack([k, (k + 1) % 3, (k + 2) % 3], axis=1)
+            Q = np.take_along_axis(P, r[:, :, None], axis=1)
+            mid = 0.5 * (Q[:, 0] + Q[:, 1])
+            P = np.concatenate([np.stack([Q[:, 0], mid, Q[:, 2]], axis=1),
+                                np.stack([mid, Q[:, 1], Q[:, 2]], axis=1)])
+        return np.concatenate(done)
+
+# =====================================================================================
+
+    def _get_surface_distance2(self, P: torch.Tensor, band: float, chunk_pairs: int = 1_000_000) -> torch.Tensor:
+        """
+        Squared distance from the grid points to the nearest surface piece, within the band.
+
+        Every piece spans at most one grid spacing along each axis, so the grid
+        points within the band distance of it lie in a box of a fixed number of
+        points. The exact point to segment or point to triangle distance is
+        computed for all of them, and the smallest value per grid point is kept.
+        Grid points farther away than the band get the squared band distance.
+
+        Returns
+        -------
+        dist2 : torch.Tensor, shape (prod(ndiv),)
+            Squared distance, at most `band**2`.
+        """
+        nd = self._ndim
+        dev, f64 = P.device, torch.float64
+        ndiv = [int(n) for n in self._ndiv]
+        strides = [int(np.prod(ndiv[a + 1:])) for a in range(nd)]
+        h = torch.as_tensor(self._ddiv, dtype=f64, device=dev)
+        M = [int(np.floor(2.0 * band / self._ddiv[a])) + 2 for a in range(nd)]
+        offs = torch.stack(torch.meshgrid(*[torch.arange(m, device=dev) for m in M], indexing='ij'),
+                           dim=-1).reshape(-1, nd)
+        # Point o of the box lies at (o*h - band) to (o*h - band + h) from the lowest corner of the piece,
+        # whose extent is at most h, so points that are farther than the band from it in any case are left out
+        lo_rel = offs.to(f64) * h - band
+        gap = torch.maximum(lo_rel - h, -(lo_rel + h)).clamp_min(0.0)
+        offs = offs[(gap ** 2).sum(-1) <= band * band]
+        dist2 = torch.full((int(np.prod(ndiv)),), band * band, dtype=f64, device=dev)
+        chunk = max(1, chunk_pairs // offs.shape[0])
+
+        def dot(u, v):
+            return sum(ui * vi for ui, vi in zip(u, v))
+
+        def cross(u, v):
+            return [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+
+        def seg2(r, e):
+            # r: point minus start of the edge, e: edge vector, both as components
+            t = (dot(r, e) / dot(e, e).clamp_min(1.0e-300)).clamp_(0.0, 1.0)
+            return sum((ri - t * ei) ** 2 for ri, ei in zip(r, e))
+
+        for s in range(0, P.shape[0], chunk):
+            T = P[s:s + chunk]
+            lo = torch.ceil((T.amin(dim=1) - band) / h - 0.5).long()
+            # Components are kept as separate (t, K) tensors, which is faster than a last axis of length ndim
+            idx = [lo[:, ax:ax + 1] + offs[None, :, ax] for ax in range(nd)]
+            x = [(idx[ax].to(f64) + 0.5) * float(self._ddiv[ax]) for ax in range(nd)]
+            A = [T[:, 0, ax:ax + 1] for ax in range(nd)]
+            B = [T[:, 1, ax:ax + 1] for ax in range(nd)]
+            ra = [x[ax] - A[ax] for ax in range(nd)]
+            e_ab = [B[ax] - A[ax] for ax in range(nd)]
+            if nd == 2:
+                d2 = seg2(ra, e_ab)
+            else:
+                C = [T[:, 2, ax:ax + 1] for ax in range(3)]
+                e_bc = [C[ax] - B[ax] for ax in range(3)]
+                e_ca = [A[ax] - C[ax] for ax in range(3)]
+                rb = [x[ax] - B[ax] for ax in range(3)]
+                rc = [x[ax] - C[ax] for ax in range(3)]
+                nrm = cross(e_ab, [-v for v in e_ca])
+                nn = dot(nrm, nrm)
+                # Over the triangle when the point lies on the inner side of all three edges
+                over = ((dot(ra, cross(nrm, e_ab)) >= 0) & (dot(rb, cross(nrm, e_bc)) >= 0)
+                        & (dot(rc, cross(nrm, e_ca)) >= 0) & (nn > 0))
+                plane = dot(ra, nrm) ** 2 / nn.clamp_min(1.0e-300)
+                edges = torch.minimum(torch.minimum(seg2(ra, e_ab), seg2(rb, e_bc)), seg2(rc, e_ca))
+                d2 = torch.where(over, plane, edges)
+            valid = torch.ones_like(d2, dtype=torch.bool)
+            flat = torch.zeros_like(idx[0])
+            for ax in range(nd):
+                ia = idx[ax]
+                if self._bc[ax] == 'PERIODIC':
+                    ia = torch.remainder(ia, ndiv[ax])
+                else:
+                    valid &= (ia >= 0) & (ia < ndiv[ax])
+                flat += ia * strides[ax]
+            flat = torch.where(valid, flat, torch.zeros_like(flat))
+            d2 = torch.where(valid, d2, torch.full_like(d2, float('inf')))
+            dist2.scatter_reduce_(0, flat.reshape(-1), d2.reshape(-1), reduce='amin')
+        return dist2
+
+# =====================================================================================
+
+    def _get_surface_inside(self, P: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, int]:
+        """
+        Inside of a closed surface, from its crossings with the grid lines.
+
+        Along each axis, the crossings of every grid line with the surface pieces
+        are sorted, and the stretches between the first and second, third and
+        fourth crossing and so on are inside. Periodic axes wrap the stretches
+        around. In 2D, a segment crosses a line when one end point lies on or
+        below it and the other above, which counts a crossing at a shared end
+        point once. In 3D, the lines are moved by about 1e-7 grid spacings, so
+        that they do not pass exactly through edges or vertices of the surface.
+        Lines with an odd number of crossings give no result. The inside is the
+        majority of the axes with a result, with ties decided by the lowest axis.
+
+        Returns
+        -------
+        inside : torch.Tensor of bool, shape ndiv
+            True inside the surface.
+        disagree : torch.Tensor of bool, shape ndiv
+            True where the axes disagree.
+        n_odd : int
+            Number of grid lines with an odd number of crossings.
+        """
+        nd = self._ndim
+        dev, f64 = P.device, torch.float64
+        ndiv = [int(n) for n in self._ndiv]
+        shift = [0.0] * nd if nd == 2 else [1.0e-7 * np.sqrt(2.0) * self._ddiv[0], 1.0e-7 * np.sqrt(3.0) * self._ddiv[1],
+                                            1.0e-7 * np.sqrt(5.0) * self._ddiv[2]]
+        votes = torch.zeros(ndiv, dtype=torch.int32, device=dev)
+        n_in = torch.zeros(ndiv, dtype=torch.int32, device=dev)
+        n_out = torch.zeros(ndiv, dtype=torch.int32, device=dev)
+        first = torch.zeros(ndiv, dtype=torch.bool, device=dev)
+        has_first = torch.zeros(ndiv, dtype=torch.bool, device=dev)
+        n_odd = 0
+        for a in range(nd):
+            qs = [q for q in range(nd) if q != a]
+            n_lines = int(np.prod([ndiv[q] for q in qs]))
+            line_strides = [int(np.prod([ndiv[q] for q in qs[i + 1:]])) for i in range(len(qs))]
+            lo = [torch.ceil((P[:, :, q].amin(dim=1) - shift[q]) / self._ddiv[q] - 0.5).long() for q in qs]
+            lines, xs = [], []
+            for o in itertools.product((0, 1), repeat=len(qs)):
+                j = [lo[i] + o[i] for i in range(len(qs))]
+                y = [(j[i].to(f64) + 0.5) * self._ddiv[q] + shift[q] for i, q in enumerate(qs)]
+                if nd == 2:
+                    q = qs[0]
+                    q0, q1 = P[:, 0, q], P[:, 1, q]
+                    hit = ((q0 <= y[0]) & (y[0] < q1)) | ((q1 <= y[0]) & (y[0] < q0))
+                    den = torch.where(hit, q1 - q0, torch.ones_like(q0))
+                    x = P[:, 0, a] + (y[0] - q0) / den * (P[:, 1, a] - P[:, 0, a])
+                else:
+                    q, r = qs
+                    A, B, C = P[:, 0], P[:, 1], P[:, 2]
+                    det = (B[:, q] - A[:, q]) * (C[:, r] - A[:, r]) - (B[:, r] - A[:, r]) * (C[:, q] - A[:, q])
+                    den = torch.where(det != 0, det, torch.ones_like(det))
+                    yq, yr = y[0] - A[:, q], y[1] - A[:, r]
+                    l1 = (yq * (C[:, r] - A[:, r]) - yr * (C[:, q] - A[:, q])) / den
+                    l2 = ((B[:, q] - A[:, q]) * yr - (B[:, r] - A[:, r]) * yq) / den
+                    l0 = 1.0 - l1 - l2
+                    hit = (det != 0) & (l0 >= 0) & (l1 >= 0) & (l2 >= 0)
+                    x = l0 * A[:, a] + l1 * B[:, a] + l2 * C[:, a]
+                line = torch.zeros_like(j[0])
+                for i, q in enumerate(qs):
+                    if self._bc[q] == 'PERIODIC':
+                        j[i] = torch.remainder(j[i], ndiv[q])
+                    else:
+                        hit &= (j[i] >= 0) & (j[i] < ndiv[q])
+                    line += j[i] * line_strides[i]
+                lines.append(line[hit])
+                xs.append(x[hit])
+            line, x = torch.cat(lines), torch.cat(xs)
+            order = torch.argsort(x)
+            line, x = line[order], x[order]
+            order = torch.sort(line, stable=True).indices
+            line, x = line[order], x[order]
+            counts = torch.bincount(line, minlength=n_lines)
+            odd = counts % 2 == 1
+            n_odd += int(odd.sum())
+            start = torch.cumsum(counts, 0) - counts
+            rank = torch.arange(line.numel(), device=dev) - start[line]
+            enter = torch.nonzero((rank % 2 == 0) & ~odd[line]).reshape(-1)
+            ln = line[enter]
+            n_a = ndiv[a]
+            ia = torch.ceil(x[enter] / self._ddiv[a] - 0.5).long()
+            ib = torch.ceil(x[enter + 1] / self._ddiv[a] - 0.5).long()
+            if self._bc[a] == 'PERIODIC':
+                full = ib - ia >= n_a
+                m = torch.div(ia, n_a, rounding_mode='floor')
+                ia, ib = ia - m * n_a, ib - m * n_a
+                wrap = (ib > n_a) & ~full                             # stretch continues from the start
+                ib_wrap = ib[wrap] - n_a
+                ia = torch.where(full, torch.zeros_like(ia), ia)
+                ib = torch.where(full | wrap, torch.full_like(ib, n_a), ib)
+                pos = [ia, ib, torch.zeros_like(ib_wrap), ib_wrap]
+                ln_all = [ln, ln, ln[wrap], ln[wrap]]
+                val = [1, -1, 1, -1]
+            else:
+                pos = [ia.clamp(0, n_a), ib.clamp(0, n_a)]
+                ln_all = [ln, ln]
+                val = [1, -1]
+            diff = torch.zeros(n_lines * (n_a + 1), dtype=torch.int32, device=dev)
+            for p_, l_, v_ in zip(pos, ln_all, val):
+                diff.index_add_(0, l_ * (n_a + 1) + p_, torch.full_like(p_, v_, dtype=torch.int32))
+            cover = torch.cumsum(diff.reshape(n_lines, n_a + 1), dim=1)[:, :n_a] > 0
+            cover = torch.movedim(cover.reshape(*[ndiv[q] for q in qs], n_a), -1, a)
+            ok = torch.movedim((~odd).reshape(*[ndiv[q] for q in qs], 1).expand(*[ndiv[q] for q in qs], n_a), -1, a)
+            votes += torch.where(ok, 2 * cover.int() - 1, torch.zeros_like(votes))
+            n_in += (ok & cover).int()
+            n_out += (ok & ~cover).int()
+            first = torch.where(ok & ~has_first, cover, first)
+            has_first |= ok
+        inside = torch.where(votes != 0, votes > 0, first)
+        return inside, (n_in > 0) & (n_out > 0), n_odd
 
 # =====================================================================================
 
