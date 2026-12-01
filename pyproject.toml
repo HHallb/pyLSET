@@ -54,6 +54,7 @@ docs = [
 [project.urls]
 Homepage = "https://github.com/HHallb/pyLSET"
 Repository = "https://github.com/HHallb/pyLSET"
+Documentation = "https://hhallb.github.io/pyLSET/"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -56,7 +56,7 @@ sim.write_vtk_image('grains', [sim.get_phi_max(), sim.get_domain_map()], ['phi_m
 sim.write_vtk_interfaces('grain_boundaries')
 ```
 
-The documentation in `docs/` is built with `mkdocs serve`.
+The [pyLSET documentation](https://hhallb.github.io/pyLSET/) is built with MkDocs Material. To preview it locally, run `mkdocs serve` from the repository folder.
 
 ## Examples
 
