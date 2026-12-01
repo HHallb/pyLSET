@@ -6,7 +6,17 @@
 
 ## Overview
 
-pyLSET is an open-source Python package for simulating evolving interface networks in two and three dimensions, with grain boundary evolution in polycrystals as primary applications. Each grain or region is represented by a signed distance function on a fixed Cartesian grid. Built on PyTorch, pyLSET runs on CPUs and GPUs and combines curvature-driven motion with local and anisotropic interface properties, stored-energy driving forces, prescribed advection, immobile geometries and scalar-field coupling. Its examples support method development, teaching and scientific studies of microstructure evolution.
+pyLSET is an open-source Python package for simulating evolving interface networks in two and three dimensions, with grain boundary evolution in polycrystals as primary applications. Each grain or region is represented by a signed distance function on a fixed Cartesian grid. Built on PyTorch, pyLSET runs on CPUs and GPUs and combines curvature-driven motion with local and anisotropic interface properties, stored-energy driving forces, prescribed advection, immobile geometries and scalar-field coupling. Its examples support method development, teaching and scientific studies of microstructure evolution. Areas of application include:
+
+### Areas of application
+
+- **Materials science:** Grain growth and microstructure evolution in two- and three-dimensional polycrystals, including simulations initialized from experimental grain maps.
+
+- **Recrystallization and annealing:** Grain boundary migration driven by stored-energy differences, with mobility varying across steady or transient temperature fields.
+
+- **Microstructures with inclusions and free surfaces:** Grain growth around immobile particles, holes and specimen boundaries, including non-rectangular geometries.
+
+- **Field-driven interface evolution:** Boundary motion under prescribed velocity fields or coupled scalar fields such as temperature.
 
 pyLSET is the level set sibling of the Python-based phase field crystal code [pyPFC](https://github.com/HHallb/pyPFC).
 
@@ -34,9 +44,7 @@ pyLSET is the level set sibling of the Python-based phase field crystal code [py
 
 3. [Examples](examples.md)
 
-4. 
-
-2. [API Reference](api/core.md)
+4. [API Reference](api/core.md)
 
 ## References
 
