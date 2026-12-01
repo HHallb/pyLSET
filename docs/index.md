@@ -4,39 +4,39 @@
 
 ![polycrystal](images/pylset_3d_polycrystal.png)
 
-# Overview
+## Overview
 
-pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. pyLSET runs on CPUs or GPUs through PyTorch. pyLSET is the level set sibling of the Python-based phase field crystal code [pyPFC](https://github.com/HHallb/pyPFC).
+pyLSET is an open-source Python package for simulating evolving interface networks in two and three dimensions, with grain boundary evolution in polycrystals as primary applications. Each grain or region is represented by a signed distance function on a fixed Cartesian grid. Built on PyTorch, pyLSET runs on CPUs and GPUs and combines curvature-driven motion with local and anisotropic interface properties, stored-energy driving forces, prescribed advection, immobile geometries and scalar-field coupling. Its examples support method development, teaching and scientific studies of microstructure evolution.
 
-## The level set representation
+pyLSET is the level set sibling of the Python-based phase field crystal code [pyPFC](https://github.com/HHallb/pyPFC).
 
-Every domain, for example a grain, a particle or a region bounded by a free surface, is represented by a level set function $\phi$. It is a signed distance function that is positive inside the domain, zero on its boundary and negative outside. Interfaces, such as grain boundaries, are the zero contours of these functions.
+## Key Features
 
-Isotropic interface motion with interface mobility $\mu$ and interface energy $\gamma$ follows
+- **Two- and three-dimensional simulations:** Use fixed Cartesian grids with periodic or mirror boundary conditions.
 
-$$
-\partial_t\phi = \mu\gamma\,|\nabla\phi|\,\nabla\cdot\frac{\nabla\phi}{|\nabla\phi|},
-$$
+- **CPU and GPU execution:** Choose the device and floating-point precision through PyTorch.
 
-which reduces to $\partial_t\phi = \mu\gamma\Delta\phi$ while $\phi$ is a signed distance function.
+- **Flexible geometry setup:** Initialize from pixel or voxel label maps, or read surfaces from STL, VTK, Gmsh and CAD files.
 
-## Setting up the geometry
+- **Versatile interface physics:** Set local or anisotropic interface energies and mobilities, and include curvature flow, stored-energy driving forces or prescribed advection.
 
-The level sets are built by `do_sdf()` from a label array with one domain ID per grid point, for example a Voronoi tessellation or a grain map from tomography. Domains of a known shape, such as particles or parts from a CAD program, can instead be read from STL, VTK, Gmsh and CAD files with `load_surface()`. `do_surface_sdf()` then computes the exact signed distance to the surface, which `do_sdf()` uses in place of the distance found from the labels. This matters mainly for immobile domains that carry a condition of a scalar field on their surface. See the [Quick Start](quick_start.md) and [Geometry from Surface Files](api/core.md#geometry-from-surface-files).
+- **Junction-aware correction:** Correct gaps and overlaps between domains, with energy-weighted junction corrections for interfaces with unequal energies.
 
-## A time step
+- **Immobile regions and field coupling:** Represent holes, particles, inclusions or specimen surfaces, and solve scalar fields on the simulation grid with interface properties that can depend on field values.
 
-A time step in pyLSET consists of two parts.
+- **Memory-aware simulation and data output:** Use dynamic graph coloring to reduce memory use, and save results or checkpoints in VTK and HDF5 formats.
 
-1. `do_step_update()` evolves all mobile level sets, every step.
-2. At intervals chosen by the user, typically every 10th or 20th step, `do_reinitialization()` restores the signed distance property, `do_interaction_correction()` removes voids and overlaps between neighboring level sets and `do_reinitialization()` is called again. With coloring, `do_recoloring()` and, with property functions, `do_property_update()` are called at the same interval.
+## Getting Started
 
-## Further reading
+1. [Installation](installation.md)
 
-- [Installation](installation.md)
-- [Quick Start](quick_start.md)
-- [Examples](examples.md)
-- [API Reference](api/core.md)
+2. [Quick Start](quick_start.md)
+
+3. [Examples](examples.md)
+
+4. 
+
+2. [API Reference](api/core.md)
 
 ## References
 

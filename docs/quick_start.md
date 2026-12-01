@@ -1,6 +1,31 @@
 ![pyLSET logo](images/pyLSET_logo_transparent.png)
 
-# Quick Start
+# Quick Start Guide
+
+## The Level Set Representation
+
+Every domain, for example a grain, a particle or a region bounded by a free surface, is represented by a level set function \phi. It is a signed distance function that is positive inside the domain, zero on its boundary and negative outside. Interfaces, such as grain boundaries, are the zero contours of these functions.
+
+Isotropic interface motion with interface mobility \mu and interface energy \gamma follows
+
+$$
+\partial_t\phi = \mu\gamma\,|\nabla\phi|\,\nabla\cdot\frac{\nabla\phi}{|\nabla\phi|},
+$$
+
+which reduces to \partial_t\phi = \mu\gamma\Delta\phi while \phi is a signed distance function.
+
+## Setting Up the Geometry
+
+The level sets are built by `do_sdf()` from a label array with one domain ID per grid point, for example a Voronoi tessellation or a grain map from tomography. Domains of a known shape, such as particles or parts from a CAD program, can instead be read from STL, VTK, Gmsh and CAD files with `load_surface()`. `do_surface_sdf()` then computes the exact signed distance to the surface, which `do_sdf()` uses in place of the distance found from the labels. This matters mainly for immobile domains that carry a condition of a scalar field on their surface. See the [Quick Start](quick_start.md) and [Geometry from Surface Files](api/core.md#geometry-from-surface-files).
+
+## A Time Step
+
+A time step in pyLSET consists of two parts.
+
+1. `do_step_update()` evolves all mobile level sets, every step.
+2. At intervals chosen by the user, typically every 10th or 20th step, `do_reinitialization()` restores the signed distance property, `do_interaction_correction()` removes voids and overlaps between neighboring level sets and `do_reinitialization()` is called again. With coloring, `do_recoloring()` and, with property functions, `do_property_update()` are called at the same interval.
+
+## A First Example
 
 The following script generates a 2D Voronoi polycrystal, builds signed distance fields for its grains and evolves it by curvature-driven grain growth.
 
