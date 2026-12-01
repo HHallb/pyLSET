@@ -22,4 +22,6 @@ Optional dependencies are available as extras.
 
 For example, `pip install -e ".[fmm,edt]"`.
 
+`load_surface()` reads STL files and VTK polygon data (`.vtp`) with the required packages alone. The `mesh` extra is needed for Gmsh meshes (`.msh`) and for Gmsh geometry and CAD files (`.geo`, `.step`, `.stp`, `.iges`, `.igs`, `.brep`), which Gmsh meshes before they are read.
+
 To use a GPU, install a PyTorch build with CUDA support and set `device_type='GPU'` and `device_number` in the configuration.

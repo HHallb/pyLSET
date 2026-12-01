@@ -466,8 +466,9 @@ class setup_simulation(setup_io):
 
         A domain grows into a neighbor with a higher stored energy. The normal
         velocity of the interface of domain a against domain b, positive when a
-        grows, becomes `mu (gamma kappa + E_b - E_a)`, where kappa is the
-        curvature with the sign that makes a convex domain shrink. Stored energy
+        grows, becomes `mu (-gamma kappa + E_b - E_a)`, where kappa is the
+        curvature, positive for a convex domain, so that a convex domain
+        shrinks. Stored energy
         is energy per volume, in units of interface energy per length. The
         driving force is evaluated by `do_property_update()`, which identifies
         the domains on either side of each interface. The time step is limited
@@ -728,8 +729,10 @@ class setup_simulation(setup_io):
             `gamma + d2gamma/dtheta2`, where theta is the inclination angle. In 3D
             it is the tensor `gamma P + Hess gamma` on the tangent plane, where
             the Hessian is taken on the unit sphere of normals, and the normal
-            velocity is `mu Gamma : K` with the curvature tensor `K`. This is the
-            divergence of the Cahn-Hoffman vector for a smooth energy. The 3D
+            velocity is `mu Gamma : K` with the curvature tensor
+            `K = -P grad(n) P`, whose trace is minus the curvature kappa, so that
+            `Gamma = gamma P` gives `-mu gamma kappa`. For a smooth energy this is
+            minus the surface divergence of the Cahn-Hoffman vector. The 3D
             tensor needs seven extra grid fields and is only formed when the
             energy function reads its normal argument. The case is ignored.
         """

@@ -664,7 +664,13 @@ class setup_pre(setup_base):
         inside the surface. The inside is found by counting the crossings of the
         surface along the grid lines in each axis direction, so the orientation of
         the cells does not matter, and the result is the majority over the axes.
-        A surface that is not closed gives a warning.
+        A grid line that crosses the surface an odd number of times gives no
+        result, and a point is outside when no axis gives a result. A surface
+        that is not closed gives a warning. Small holes are thereby bridged by
+        the other axes, while the inside of a surface with a large opening is not
+        defined. Nested closed surfaces enclose the region between them, as in
+        the even-odd rule. Repeated cells are removed with a warning, since they
+        would cancel in the count.
 
         The result can be given to `do_sdf()` through `exact_sdf`, for example for
         an immobile domain with a condition of a scalar field on its surface.
@@ -711,6 +717,13 @@ class setup_pre(setup_base):
             raise ValueError("The surface has no cells")
         if C.min() < 0 or C.max() >= V.shape[0]:
             raise ValueError("cells refer to vertices that do not exist")
+        # A cell given twice would be crossed twice by the grid lines and cancel itself in the count,
+        # so repeated cells are removed, also when their vertices are repeated rather than shared
+        _, vid = np.unique(V, axis=0, return_inverse=True)
+        _, first = np.unique(np.sort(vid.reshape(-1)[C], axis=1), axis=0, return_index=True)
+        if first.size < C.shape[0]:
+            print(f"Warning: {C.shape[0] - first.size} repeated surface cells were removed.")
+            C = C[np.sort(first)]
         P = self._split_surface_cells(V[C], float(np.min(self._ddiv)))
         P = torch.as_tensor(P, dtype=torch.float64, device=self._device)
         d = torch.sqrt(self._get_surface_distance2(P, band)).clamp_max(band)

@@ -71,6 +71,8 @@ The folder `examples` holds Jupyter notebooks, described in more detail in `docs
 | `ex05_hdf5.ipynb`             | Checkpoints in HDF5 files, post-processing and a run continued from a checkpoint                                   |
 | `ex06_surface_geometry.ipynb` | Geometry from Gmsh, STEP and STL files with exact signed distances, with hot pins in a polycrystal and a radiating part |
 
+The folder `examples/paper` holds the scripts that reproduce the examples of the pyLSET paper, see its `README.md`.
+
 ## Tests
 
 ```bash

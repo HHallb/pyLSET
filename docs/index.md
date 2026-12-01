@@ -6,7 +6,7 @@
 
 # Overview
 
-pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. pyLSET runs on CPUs or GPUs through PyTorch. pyLSET is the level set sibling of the Python-based phase field crystal code [pyPFC]([GitHub - HHallb/pyPFC: pyPFC: An Open-Source Python Package for Phase Field Crystal Simulations · GitHub](https://github.com/HHallb/pyPFC)).
+pyLSET is a Python package for level set simulations of interface networks in 2D and 3D, with grain boundaries in polycrystals as the primary application. pyLSET runs on CPUs or GPUs through PyTorch. pyLSET is the level set sibling of the Python-based phase field crystal code [pyPFC](https://github.com/HHallb/pyPFC).
 
 ## The level set representation
 
@@ -20,12 +20,16 @@ $$
 
 which reduces to $\partial_t\phi = \mu\gamma\Delta\phi$ while $\phi$ is a signed distance function.
 
+## Setting up the geometry
+
+The level sets are built by `do_sdf()` from a label array with one domain ID per grid point, for example a Voronoi tessellation or a grain map from tomography. Domains of a known shape, such as particles or parts from a CAD program, can instead be read from STL, VTK, Gmsh and CAD files with `load_surface()`. `do_surface_sdf()` then computes the exact signed distance to the surface, which `do_sdf()` uses in place of the distance found from the labels. This matters mainly for immobile domains that carry a condition of a scalar field on their surface. See the [Quick Start](quick_start.md) and [Geometry from Surface Files](api/core.md#geometry-from-surface-files).
+
 ## A time step
 
-A time step in pyLSET consists of three calls.
+A time step in pyLSET consists of two parts.
 
 1. `do_step_update()` evolves all mobile level sets, every step.
-2. Ran at some user-chosen intervals, typically every 10th or 20th step, `do_reinitialization()` restores the signed distance property, `do_interaction_correction()` removes voids and overlaps between neighboring level sets and `do_reinitialization()` is called again. With coloring, `do_recoloring()` and, with property functions, `do_property_update()` are called at the same interval.
+2. At intervals chosen by the user, typically every 10th or 20th step, `do_reinitialization()` restores the signed distance property, `do_interaction_correction()` removes voids and overlaps between neighboring level sets and `do_reinitialization()` is called again. With coloring, `do_recoloring()` and, with property functions, `do_property_update()` are called at the same interval.
 
 ## Further reading
 

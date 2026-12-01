@@ -1793,6 +1793,19 @@ class test_surface(unittest.TestCase):
         with self.assertRaises(ValueError):
             sim.do_surface_sdf(V * 10.0 + 16.0, F)
 
+    def test_repeated_cells(self):
+        # Repeated triangles, also with repeated vertices, would cancel in the crossing count
+        sim = make_sim([32.0] * 3, [32] * 3)
+        V, F = icosphere(2)
+        V = V * 10.0 + 16.0
+        ref = sim.do_surface_sdf(V, F)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            phi = sim.do_surface_sdf(np.vstack([V, V]), np.vstack([F, F[:, ::-1] + len(V)]))
+        self.assertIn(f'{len(F)} repeated surface cells were removed', out.getvalue())
+        self.assertNotIn('does not seem to be closed', out.getvalue())
+        np.testing.assert_allclose(phi, ref, atol=1e-12)
+
     def test_exact_sdf_in_do_sdf(self):
         # Polycrystal around an immobile disc with the exact distance to its surface
         sim = make_sim([64.0, 64.0], [64, 64], use_coloring=True)

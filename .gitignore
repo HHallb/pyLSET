@@ -27,6 +27,7 @@ Thumbs.db
 # Project specific
 examples/ex*_output*/
 examples/test_*
+examples/paper/output/
 
 # Distribution / packaging
 .Python
