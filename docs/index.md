@@ -46,6 +46,12 @@ pyLSET is the level set sibling of the Python-based phase field crystal code [py
 
 4. [API Reference](api/core.md)
 
+## Acknowledegment
+
+If you use pyLSET or any of its components for a publication or presentation you are kindly asked to include a reference to the arXiv paper:
+
+[arXiv:2612.01262](https://arxiv.org/abs/2612.01262)
+
 ## References
 
 Further details on level set modeling and example applications can be found in:
